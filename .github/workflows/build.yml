@@ -1,0 +1,90 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  firmware:
+    name: Compile ESP32-C3 firmware
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: arduino/setup-arduino-cli@v2
+
+      - name: Install ESP32 core 4.0
+        run: |
+          URL=https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index --additional-urls $URL
+          arduino-cli core install esp32:esp32@4.0.0 --additional-urls $URL
+          arduino-cli lib install "Adafruit SSD1306" "Adafruit GFX Library"
+
+      - name: Compile C3_Control
+        run: |
+          arduino-cli compile --fqbn esp32:esp32:makergo_c3_supermini:PartitionScheme=huge_app \
+            --output-dir out/C3_Control firmware/C3_Control
+
+      - name: Compile C3_Antenna_Test
+        run: |
+          arduino-cli compile --fqbn esp32:esp32:makergo_c3_supermini \
+            firmware/C3_Antenna_Test
+
+      - name: Keep firmware binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: C3_Control-firmware
+          path: out/C3_Control/*.merged.bin
+
+  android:
+    name: Build Android app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Build APK
+        working-directory: android
+        run: gradle assembleDebug --no-daemon
+
+      - name: Keep APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: C3Control-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+
+  release:
+    name: Publish download
+    if: github.ref == 'refs/heads/main'
+    needs: [firmware, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dl
+
+      - name: Create "latest" release with APK and firmware
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cp dl/C3Control-apk/app-debug.apk C3Control.apk
+          cp dl/C3_Control-firmware/*.merged.bin C3_Control-firmware.bin
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest C3Control.apk C3_Control-firmware.bin \
+            --target "${{ github.sha }}" \
+            --title "C3 Control - latest build" \
+            --notes "C3Control.apk: install on Android 8+. C3_Control-firmware.bin: full flash image for ESP32-C3 SuperMini (flash at address 0x0)."
