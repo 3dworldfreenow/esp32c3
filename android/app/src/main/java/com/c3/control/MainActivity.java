@@ -172,14 +172,15 @@ public class MainActivity extends Activity {
     // UI
     LinearLayout root, chatList, boardsList, pktList, setPage;
     ScrollView chatScroll;
-    final View[] pages = new View[4];
-    final TextView[] navItems = new TextView[4];
+    final View[] pages = new View[5];
+    final RadarPage radar = new RadarPage(this);
+    final TextView[] navItems = new TextView[5];
     TextView tTitle, tState, tNet, tPhone, tLink, tLog;
     Button bConnect, bTo, bMon, bMic;
     EditText eKey, eMsg, eName, eNet;
     CheckBox cAuto, cLr;
     final List<String> logLines = new ArrayList<>();
-    static final String[] PAGE_TITLES = {"Chat", "Boards", "Packets", "Settings"};
+    static final String[] PAGE_TITLES = {"Chat", "Boards", "Packets", "Settings", "Wi-Fi Radar"};
 
     // ================================================================
     //  Lifecycle
@@ -283,6 +284,7 @@ public class MainActivity extends Activity {
         pages[1] = scrollOf(boardsList = vbox());
         pages[2] = buildPackets();
         pages[3] = scrollOf(setPage = vbox());
+        pages[4] = radar.build();
         buildSettings();
         for (View v : pages) content.addView(v, new FrameLayout.LayoutParams(-1, -1));
 
@@ -290,8 +292,9 @@ public class MainActivity extends Activity {
         LinearLayout nav = new LinearLayout(this);
         nav.setBackgroundColor(SURF);
         nav.setPadding(dp(6), dp(6), dp(6), dp(6));
-        String[][] items = {{"💬", "Chat"}, {"📡", "Boards"}, {"🧾", "Packets"}, {"⚙", "Settings"}};
-        for (int i = 0; i < 4; i++) {
+        String[][] items = {{"💬", "Chat"}, {"📡", "Boards"}, {"🧾", "Packets"}, {"⚙", "Settings"}, {"📶", "Radar"}};
+        int[] order = {0, 1, 4, 2, 3};   // Radar sits in the middle of the bar
+        for (int i : order) {
             final int k = i;
             TextView t = new TextView(this);
             t.setText(items[i][0] + "\n" + items[i][1]);
@@ -310,7 +313,7 @@ public class MainActivity extends Activity {
     }
 
     void showPage(int k) {
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             pages[i].setVisibility(i == k ? View.VISIBLE : View.GONE);
             navItems[i].setTextColor(i == k ? ACC : DIM);
             navItems[i].setBackground(i == k ? round(Color.rgb(30, 48, 74), 16) : null);
@@ -1583,6 +1586,7 @@ public class MainActivity extends Activity {
         public void run() {
             if (ready && gatt != null) enqueue(() -> { if (gatt == null || !gatt.readRemoteRssi()) opDone(); });
             if (connected() && pollCount++ % 3 == 0) send("GET");
+            radar.tick();
             ui.postDelayed(this, 1500);
         }
     };
@@ -1711,7 +1715,9 @@ public class MainActivity extends Activity {
         try {
             JSONObject o = new JSONObject(line);
             switch (o.optString("t")) {
-                case "st": showStatus(o); break;
+                case "st": showStatus(o); radar.updateBoards(o); break;
+                case "radar": radar.onData(o); break;
+                case "rstate": radar.onState(o); break;
                 case "scan": showScan(o); break;
                 case "err":
                     log("Board error: " + o.optString("msg"));

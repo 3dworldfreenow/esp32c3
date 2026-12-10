@@ -59,6 +59,23 @@ If upload fails: hold **BOOT**, tap **RST**, release BOOT, upload again.
 
 All boards must use the **same channel and network key**.
 
+## Wi-Fi radar (motion sensing)
+
+Pick 2 or more boards in the app's **Radar** tab and press **Start radar**. The boards ping each other
+(10-50 times per second) with 802.11n packets and read the Wi-Fi **CSI** (Channel State Information) of every
+ping. Twice a second each board sends a small summary per link (signal, "wander" = how much the channel
+shape changed, "jitter") to the board you are connected to. The app compares it to a calibrated
+"still room" baseline and shows **Still / Motion / Strong motion**, a live graph and a sub-channel heat strip.
+
+- Put the boards 2-5 m apart, with the area to watch between them, at about chest height.
+- Press **Calibrate** with the room empty and still for 10 s, then set the sensitivity.
+- It detects movement and presence - it cannot show where a person is or what they look like.
+- While the radar runs, board-to-board pings use 802.11n, so chat and files share the airtime.
+- The radar switches itself off after 10 minutes unless the app keeps it alive.
+
+Based on the ideas in [espressif/esp-csi](https://github.com/espressif/esp-csi) and
+[ESPectre](https://github.com/francescopace/espectre).
+
 ## Notes
 
 - **Long Range Bluetooth** needs a phone with *LE Coded PHY* (Settings tab shows YES/NO).
