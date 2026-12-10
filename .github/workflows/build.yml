@@ -25,6 +25,11 @@ jobs:
           arduino-cli core install esp32:esp32@4.0.0 --additional-urls $URL
           arduino-cli lib install "Adafruit SSD1306" "Adafruit GFX Library"
 
+      - name: Show ESP32-C3 Bluetooth / CSI build options (core 4.0)
+        run: |
+          find ~/.arduino15/packages/esp32/tools -path "*esp32c3*" -name sdkconfig.h | head -1 | while read f; do
+            echo "== $f"; grep -E "BLUEDROID_ENABLED|NIMBLE_ENABLED|BLE_50|EXT_ADV|EXT_SCAN|NIMBLE_MAX_EXT|LL_CFG_FEAT_LE_CODED|NIMBLE_EXT|CSI_ENABLED" "$f" || true; done
+
       - name: Compile C3_Control
         run: |
           arduino-cli compile --fqbn esp32:esp32:makergo_c3_supermini:PartitionScheme=huge_app \
@@ -54,8 +59,8 @@ jobs:
           arduino-cli core install esp32:esp32@3.3.13 --additional-urls $URL
       - name: Show ESP32-C3 Bluetooth / CSI build options (core 3.3)
         run: |
-          find ~/.arduino15/packages/esp32/tools -path "*esp32c3*" -name sdkconfig.h | head -3 | while read f; do
-            echo "== $f"; grep -E "CONFIG_BLUEDROID_ENABLED|CONFIG_BT_NIMBLE_ENABLED|CONFIG_BT_BLE_50_FEATURES_SUPPORTED|CONFIG_BT_BLE_42_FEATURES_SUPPORTED|CONFIG_ESP_WIFI_CSI_ENABLED" "$f" || true; done
+          find ~/.arduino15/packages/esp32/tools -path "*esp32c3*" -name sdkconfig.h | head -1 | while read f; do
+            echo "== $f"; grep -E "BLUEDROID_ENABLED|NIMBLE_ENABLED|BLE_50|EXT_ADV|EXT_SCAN|NIMBLE_MAX_EXT|LL_CFG_FEAT_LE_CODED|NIMBLE_EXT|CSI_ENABLED" "$f" || true; done
       - name: Compile C3_Control
         run: |
           arduino-cli compile --fqbn esp32:esp32:makergo_c3_supermini:PartitionScheme=huge_app firmware/C3_Control
