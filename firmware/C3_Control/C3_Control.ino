@@ -21,6 +21,7 @@
  *   MSG <id|0> <text>              chat (0 = everyone)
  *   RCMD <id> <passkey> <command>  run GET / SET k v / RESTART on another board
  *   SET <key> <value>              wifi wtx wmode ch ssid pass btx blelr name nick key netkey id web
+ *                                  link 0 auto|1 BT long range|2 ESP-NOW|3 ESP-NOW LR   lrtx -12..20
  *   FILE <id|0> <fid> <i> <n> <data>   photo / voice / video in chunks (i=0: "type;name;bytes")
  *   RADAR on <id,id,..> <rate> | RADAR off | RADAR state     Wi-Fi radar (CSI motion sensing)
  *   SCAN  UNPAIR  RESTART
@@ -169,7 +170,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.5"
+#define FW_VERSION "3.6"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -208,6 +209,8 @@ struct Settings {
   uint32_t key;
   String netkey;
   bool web;
+  int link;      // 0 auto (all links), 1 Bluetooth Long Range, 2 ESP-NOW, 3 ESP-NOW LR
+  int lrtx;      // Bluetooth Long Range power for the board link, dBm
 } cfg;
 bool brownoutFallback = false;
 
@@ -235,6 +238,8 @@ struct Peer {
   int rssi = 0, hops = 0, users = 0;
   IPAddress ip;
   uint8_t mac[6] = {0};    // for ESP-NOW unicast (radio-level resend)
+  uint32_t btSeen = 0;     // heard over Bluetooth Long Range
+  int btRssi = 0;
   bool hasMac = false;
   String via = "lost";
 };
@@ -266,7 +271,7 @@ uint32_t deferredAt = 0;
 bool deferredRestart = false;
 
 // ---------------- queues from radio/BLE tasks ----------------
-struct Pkt { uint8_t d[250]; int16_t len; int8_t rssi; uint8_t mac[6]; };
+struct Pkt { uint8_t d[250]; int16_t len; int8_t rssi; uint8_t mac[6]; uint8_t via; };   // via 0 ESP-NOW, 1 Bluetooth LR
 QueueHandle_t pktQueue;
 struct Ev { uint8_t kind; uint16_t conn; uint16_t mtu; char text[220]; };   // 0 write 1 conn 2 disc 3 mtu
 QueueHandle_t evQueue;
@@ -282,6 +287,10 @@ void bleDisconnect(uint16_t conn);
 void bleStartAdv();
 void bleRequestPhy(uint16_t conn, int phy);
 void startBle();
+bool btLinkReady();
+bool btLinkQueue(const uint8_t *frame, size_t n);
+void btLinkTask();
+volatile uint32_t btSent = 0, btHeard = 0;
 void radarApply(const String &body);
 String radarJson(const String &body);
 uint16_t phyConn = 0xFFFF;
@@ -350,6 +359,8 @@ void loadSettings() {
   cfg.key    = prefs.getUInt("key", 8989);
   cfg.netkey = prefs.getString("netkey", DEFAULT_NETKEY);
   cfg.web    = prefs.getBool("web", false);
+  cfg.link   = prefs.getInt("link", 0);         // auto: listen on every link, use the best one
+  cfg.lrtx   = prefs.getInt("lrtx", 20);        // max Bluetooth power for the long-range board link
   if (!cfg.ssid.length()) cfg.ssid = "C3-" + hexId(cfg.id);
   if (!cfg.name.length()) cfg.name = "C3-" + hexId(cfg.id);
   if (!cfg.nick.length()) cfg.nick = hexId(cfg.id);
@@ -438,18 +449,21 @@ Peer *findPeer(uint16_t id, bool create) {
 }
 
 bool wifiLinkUp(const Peer &p) { return p.udpSeen && millis() - p.udpSeen < NEIGH_TIMEOUT && p.ip != IPAddress(); }
-bool isNeighbor(const Peer &p) { return p.neighSeen && millis() - p.neighSeen < NEIGH_TIMEOUT; }
+bool isNeighbor(const Peer &p) { return p.neighSeen && millis() - p.neighSeen < NEIGH_TIMEOUT; }   // ESP-NOW
+bool btNeighbor(const Peer &p) { return p.btSeen && millis() - p.btSeen < NEIGH_TIMEOUT; }      // Bluetooth LR
 
 String peerVia(const Peer &p) {
   if (wifiLinkUp(p)) return "wifi";
   if (isNeighbor(p)) return "espnow";
+  if (btNeighbor(p)) return "bt";
   if (p.lastSeen && millis() - p.lastSeen < PEER_TIMEOUT) return "relay";
   return "lost";
 }
 
 int peerRssi(const Peer &p) {
   if (wifiLinkUp(p) && nearTarget == p.id && WiFi.isConnected()) return WiFi.RSSI();
-  return isNeighbor(p) ? p.rssi : 0;
+  if (isNeighbor(p)) return p.rssi;
+  return btNeighbor(p) ? p.btRssi : 0;
 }
 
 String peersJson() {
@@ -537,11 +551,21 @@ String radioSend(const Frame &f) {
 
   String via = "espnow";
   Peer *p = f.dst ? findPeer(f.dst, false) : nullptr;
+  bool useBt = btLinkReady() && (cfg.link == 0 || cfg.link == 1);
+  bool useNow = cfg.link != 1 || !btLinkReady();
   if (p && wifiLinkUp(*p)) {
     udp.beginPacket(p->ip, LINK_PORT);
     udp.write(out, n);
     if (udp.endPacket()) via = "wifi";
     else esp_now_send(BCAST, out, n);
+  } else if (useBt && (!useNow || (p && !isNeighbor(*p) && btNeighbor(*p)))) {
+    // Bluetooth Long Range only (mode 1), or the board is only heard over Bluetooth
+    via = btLinkQueue(out, n) ? "bt" : "bt-full";
+  } else if (useBt && useNow && (!p || (!isNeighbor(*p) && !btNeighbor(*p)))) {
+    // auto mode, everyone / unknown route: try every link
+    btLinkQueue(out, n);
+    espNowSendRetry(BCAST, out, n);
+    via = "espnow+bt";
   } else if (p && isNeighbor(*p) && p->hasMac) {
     if (!esp_now_is_peer_exist(p->mac)) {
       esp_now_peer_info_t pi = {};
@@ -614,7 +638,7 @@ String compactStatus() {
          ",\"wm\":" + String(cfg.wmode) + ",\"btx\":" + String(bleGetPower()) + ",\"u\":" +
          String(countKind(1) + countKind(2)) + ",\"temp\":" + String(temperatureRead(), 1) + ",\"heap\":" +
          String(ESP.getFreeHeap() / 1024) + ",\"up\":" + String(millis() / 1000) + ",\"fw\":\"" FW_VERSION "\"" +
-         ",\"bo\":" + String(brownoutFallback ? 1 : 0) + "}";
+         ",\"bo\":" + String(brownoutFallback ? 1 : 0) + ",\"link\":" + String(cfg.link) + "}";
 }
 
 String statusJson(int u) {
@@ -637,6 +661,8 @@ String statusJson(int u) {
   j += ",\"key\":" + String(cfg.key);
   j += ",\"netdef\":" + String(cfg.netkey == DEFAULT_NETKEY ? 1 : 0);
   j += ",\"web\":" + String(cfg.web ? 1 : 0);
+  j += ",\"link\":" + String(cfg.link) + ",\"lrtx\":" + String(cfg.lrtx) + ",\"btlink\":" + String(btLinkReady() ? 1 : 0);
+  j += ",\"bts\":" + String(btSent) + ",\"bth\":" + String(btHeard);
   j += ",\"bo\":" + String(brownoutFallback ? 1 : 0);
   j += ",\"relayed\":" + String(relayed) + ",\"rejected\":" + String(rejected);
   j += ",\"ens\":" + String(enSent) + ",\"enf\":" + String(enFail) + ",\"enh\":" + String(enHeard);
@@ -722,6 +748,18 @@ String applySetting(const String &key, const String &val) {
     for (auto &x : users) if (x.kind == 1) bleRequestPhy(x.conn, v);
   }
   else if (key == "web") { cfg.web = val.toInt() != 0; prefs.putBool("web", cfg.web); }
+  else if (key == "link") {
+    int v = val.toInt();
+    if (v < 0 || v > 3) return "link must be 0 auto, 1 BT long range, 2 ESP-NOW, 3 ESP-NOW LR";
+    cfg.link = v; prefs.putInt("link", v);
+    startWifi();
+  }
+  else if (key == "lrtx") {
+    int v = val.toInt();
+    if (v < -12 || v > 20) return "lrtx must be -12..20";
+    cfg.lrtx = v; prefs.putInt("lrtx", v);
+    return "Bluetooth long-range power saved - RESTART to use it";
+  }
   else return "unknown key " + key;
   return "";
 }
@@ -780,7 +818,12 @@ void processRaw(const uint8_t *data, int len, const char *via, int rssi, IPAddre
   p->lastSeen = millis();
   int hops = 1;
   for (unsigned i = 0; i < f.path.length(); i++) if (f.path[i] == '>') hops++;
-  if (oneHop) {
+  bool isBt = strcmp(via, "bt") == 0;
+  if (oneHop && isBt) {
+    p->btSeen = millis();
+    p->btRssi = rssi;
+    p->hops = 1;
+  } else if (oneHop) {
     p->neighSeen = millis();
     p->hops = 1;
     if (isWifi) { p->ip = ip; p->udpSeen = millis(); }
@@ -788,7 +831,7 @@ void processRaw(const uint8_t *data, int len, const char *via, int rssi, IPAddre
       p->rssi = rssi;
       if (mac && (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5])) { memcpy(p->mac, mac, 6); p->hasMac = true; }
     }
-  } else if (!isNeighbor(*p)) {
+  } else if (!isNeighbor(*p) && !btNeighbor(*p)) {
     p->hops = hops;
   }
   if (isWifi && nearTarget == f.src && WiFi.isConnected()) rssi = WiFi.RSSI();
@@ -871,6 +914,7 @@ void onEspNowRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len)
   k.len = len;
   k.rssi = (info && info->rx_ctrl) ? info->rx_ctrl->rssi : 0;
   if (info && info->src_addr) memcpy(k.mac, info->src_addr, 6); else memset(k.mac, 0, 6);
+  k.via = 0;
   enHeard++;
   xQueueSend(pktQueue, &k, 0);
 }
@@ -951,7 +995,7 @@ void radarStop() {
     for (auto &l : rlinks) if (l.hasMac) radarSetPeerRate(l.mac, false);
     uint8_t pr = cfg.wmode == 0 ? WIFI_PROTOCOL_11B : cfg.wmode == 1 ? (WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G)
                : (WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
-    esp_wifi_set_protocol(WIFI_IF_STA, pr);
+    esp_wifi_set_protocol(WIFI_IF_STA, pr | WIFI_PROTOCOL_LR);
   }
   radarOn = false;
   radarMacN = 0;
@@ -1203,7 +1247,7 @@ void startWifi() {
             : cfg.wmode == 1 ? (WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G)
                              : (WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
   esp_wifi_set_protocol(WIFI_IF_AP, p);
-  esp_wifi_set_protocol(WIFI_IF_STA, p);
+  esp_wifi_set_protocol(WIFI_IF_STA, p | WIFI_PROTOCOL_LR);   // LR added so ESP-NOW LR packets are heard
   WiFi.setTxPower((wifi_power_t)(int)(cfg.wtx * 4));
 
   wifiStarted = true;
@@ -1216,6 +1260,12 @@ void startWifi() {
     peer.ifidx = WIFI_IF_STA;
     peer.encrypt = false;   // frames are encrypted by c3crypto
     esp_now_add_peer(&peer);
+    if (cfg.link == 3) {    // ESP-NOW Long Range: slower air rate, longer reach
+      esp_now_rate_config_t rc = {};
+      rc.phymode = WIFI_PHY_MODE_LR;
+      rc.rate = WIFI_PHY_RATE_LORA_500K;
+      esp_now_set_peer_rate_config(BCAST, &rc);
+    }
   }
   udp.begin(LINK_PORT);
   tcpSrv.begin();
@@ -1377,6 +1427,10 @@ void bleDeleteBonds() { bleSec.deleteAllBonds(); }
 void bleDisconnect(uint16_t conn) { bleServer.disconnect(conn); }
 void bleStartAdv() { BLE.startAdvertising(); }
 void bleRequestPhy(uint16_t conn, int phy) { bleServer.setPhy(conn, (BLEPhy)phy, (BLEPhy)phy); }
+// Bluetooth Long Range board link is built for the core 3.x Bluetooth library (Bluedroid + BLE 5)
+bool btLinkReady() { return false; }
+bool btLinkQueue(const uint8_t *frame, size_t n) { return false; }
+void btLinkTask() { }
 
 void startBle() {
   BTStatus st = BLE.begin(cfg.name);
@@ -1476,8 +1530,160 @@ void bleDeleteBonds() {
 #endif
 }
 void bleDisconnect(uint16_t conn) { if (bleServer) bleServer->disconnect(bleServer->getConnId()); }
-void bleStartAdv() { BLEDevice::startAdvertising(); }
 void bleRequestPhy(uint16_t conn, int phy) { }   // the phone app asks for Long Range itself
+
+#if defined(CONFIG_BLUEDROID_ENABLED) && defined(SOC_BLE_50_SUPPORTED)
+#define C3_BTLINK 1
+// ----------------------------------------------------------------------------
+//  Bluetooth Long Range board link (Coded PHY, S8)
+//  Instance 0: normal connectable advertising so phones can find and pair.
+//  Instance 1: Coded-PHY extended advertising that carries our encrypted frames.
+//  Every board also scans Coded PHY and feeds what it hears into the same
+//  packet queue as ESP-NOW. Bluetooth 5 rule: once extended advertising is used,
+//  legacy advertising commands are refused, so phones are advertised here too.
+// ----------------------------------------------------------------------------
+static esp_ble_gap_ext_adv_t btAdvInst[2] = {{0, 0, 0}, {1, 0, 0}};
+static bool btLinkOn = false;
+static uint32_t btScanAt = 0, btLastUpdate = 0;
+static bool btScanStarted = false;
+struct BtFrame { uint8_t d[244]; uint8_t n; };
+static BtFrame btQ[8];
+static int btQHead = 0, btQCount = 0;
+
+class ExtScanCb : public BLEExtAdvertisingCallbacks {
+  void onResult(esp_ble_gap_ext_adv_report_t r) override {
+    if (r.event_type & ESP_BLE_GAP_SET_EXT_ADV_PROP_LEGACY) return;   // only extended (board) packets
+    const uint8_t *d = r.adv_data;
+    int len = r.adv_data_len, i = 0;
+    while (i + 1 < len) {
+      int l = d[i];
+      if (l == 0 || i + 1 + l > len) break;
+      // manufacturer data, company 0xC3C3, then our frame starting with 'C','3'
+      if (d[i + 1] == 0xFF && l >= 6 && d[i + 2] == 0xC3 && d[i + 3] == 0xC3 && d[i + 4] == 'C' && d[i + 5] == '3') {
+        Pkt k;
+        int n = l - 3;
+        if (n > 250) return;
+        memcpy(k.d, d + i + 4, n);
+        k.len = n;
+        k.rssi = r.rssi;
+        memcpy(k.mac, r.addr, 6);
+        k.via = 1;
+        btHeard++;
+        xQueueSend(pktQueue, &k, 0);
+        return;
+      }
+      i += l + 1;
+    }
+  }
+};
+
+bool btLinkReady() { return btLinkOn && (cfg.link == 0 || cfg.link == 1); }
+
+bool btLinkQueue(const uint8_t *frame, size_t n) {
+  if (!btLinkOn || n + 4 > 244 || btQCount >= 8) return false;
+  BtFrame &b = btQ[(btQHead + btQCount) % 8];
+  b.d[0] = n + 3;  b.d[1] = 0xFF;  b.d[2] = 0xC3;  b.d[3] = 0xC3;   // AD: manufacturer data, company 0xC3C3
+  memcpy(b.d + 4, frame, n);
+  b.n = n + 4;
+  btQCount++;
+  return true;
+}
+
+void btLinkTask() {
+  if (!btLinkOn) return;
+  uint32_t now = millis();
+  if (!btScanStarted && now > btScanAt) {   // scan params need a moment to settle
+    btScanStarted = true;
+    if (cfg.link == 0 || cfg.link == 1) BLEDevice::getScan()->startExtScan(0, 0);   // scan forever
+  }
+  // each frame stays on air ~3 advertising events, then the next one
+  if (btQCount && now - btLastUpdate >= 70) {
+    BtFrame &b = btQ[btQHead];
+    if (esp_ble_gap_config_ext_adv_data_raw(1, b.n, b.d) == ESP_OK) {
+      btSent++;
+      btQHead = (btQHead + 1) % 8;
+      btQCount--;
+      btLastUpdate = now;
+    }
+  }
+}
+
+void btLinkStart() {
+  // instance 0: connectable advertising for phones (legacy PDU, 1M)
+  esp_ble_gap_ext_adv_params_t phoneAdv = {};
+  phoneAdv.type = ESP_BLE_GAP_SET_EXT_ADV_PROP_LEGACY_IND;
+  phoneAdv.interval_min = 0x80;
+  phoneAdv.interval_max = 0xA0;
+  phoneAdv.channel_map = ADV_CHNL_ALL;
+  phoneAdv.own_addr_type = BLE_ADDR_TYPE_PUBLIC;
+  phoneAdv.peer_addr_type = BLE_ADDR_TYPE_PUBLIC;
+  phoneAdv.filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY;
+  phoneAdv.tx_power = EXT_ADV_TX_PWR_NO_PREFERENCE;
+  phoneAdv.primary_phy = ESP_BLE_GAP_PHY_1M;
+  phoneAdv.secondary_phy = ESP_BLE_GAP_PHY_1M;
+  phoneAdv.sid = 0;
+  // flags + 128-bit service UUID c3c30001-8989-4c3c-a000-00000000c3c3 (little endian)
+  static uint8_t advData[] = {0x02, 0x01, 0x06, 0x11, 0x07,
+                              0xc3, 0xc3, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa0, 0x3c, 0x4c, 0x89, 0x89, 0x01, 0x00, 0xc3, 0xc3};
+  static uint8_t rsp[31];
+  size_t nl = cfg.name.length() > 29 ? 29 : cfg.name.length();
+  rsp[0] = nl + 1; rsp[1] = 0x09;
+  memcpy(rsp + 2, cfg.name.c_str(), nl);
+  esp_ble_gap_ext_adv_set_params(0, &phoneAdv);
+  delay(20);
+  esp_ble_gap_config_ext_adv_data_raw(0, sizeof(advData), advData);
+  delay(20);
+  esp_ble_gap_config_ext_scan_rsp_data_raw(0, nl + 2, rsp);
+  delay(20);
+
+  bool boardLink = cfg.link == 0 || cfg.link == 1;
+  if (boardLink) {
+    // instance 1: Coded PHY (S8 on the primary channels) for the board-to-board link
+    esp_ble_gap_ext_adv_params_t lr = {};
+    lr.type = ESP_BLE_GAP_SET_EXT_ADV_PROP_NONCONN_NONSCANNABLE_UNDIRECTED;
+    lr.interval_min = 0x20;   // 20 ms
+    lr.interval_max = 0x28;
+    lr.channel_map = ADV_CHNL_ALL;
+    lr.own_addr_type = BLE_ADDR_TYPE_PUBLIC;
+    lr.peer_addr_type = BLE_ADDR_TYPE_PUBLIC;
+    lr.filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY;
+    lr.tx_power = cfg.lrtx;   // up to +20 dBm (the chip picks the nearest level it supports)
+    lr.primary_phy = ESP_BLE_GAP_PHY_CODED;
+    lr.secondary_phy = ESP_BLE_GAP_PHY_CODED;
+    lr.sid = 1;
+    esp_ble_gap_ext_adv_set_params(1, &lr);
+    delay(20);
+    static uint8_t first[] = {0x03, 0xFF, 0xC3, 0xC3};
+    esp_ble_gap_config_ext_adv_data_raw(1, sizeof(first), first);
+    delay(20);
+
+    BLEScan *sc = BLEDevice::getScan();
+    sc->setExtendedScanCallback(new ExtScanCb());
+    esp_ble_ext_scan_params_t sp = {};
+    sp.own_addr_type = BLE_ADDR_TYPE_PUBLIC;
+    sp.filter_policy = BLE_SCAN_FILTER_ALLOW_ALL;
+    sp.scan_duplicate = BLE_SCAN_DUPLICATE_DISABLE;
+    sp.cfg_mask = ESP_BLE_GAP_EXT_SCAN_CFG_CODE_MASK;    // listen on Coded PHY only
+    sp.coded_cfg.scan_type = BLE_SCAN_TYPE_PASSIVE;
+    sp.coded_cfg.scan_interval = 0xA0;                   // 100 ms
+    sp.coded_cfg.scan_window = 0x60;                     //  60 ms (leaves air time for Wi-Fi)
+    sc->setExtScanParams(&sp);
+    btScanAt = millis() + 1500;
+  }
+  esp_ble_gap_ext_adv_start(boardLink ? 2 : 1, btAdvInst);
+  btLinkOn = boardLink;
+  Serial.printf("[boot] Bluetooth: phones + %s\n", boardLink ? "Long Range board link (Coded PHY)" : "no board link");
+}
+
+void bleStartAdv() { esp_ble_gap_ext_adv_start(1, &btAdvInst[0]); }   // phones (instance 0)
+
+#else
+#define C3_BTLINK 0
+void bleStartAdv() { BLEDevice::startAdvertising(); }
+bool btLinkReady() { return false; }
+bool btLinkQueue(const uint8_t *frame, size_t n) { return false; }
+void btLinkTask() { }
+#endif
 
 void startBle() {
   BLEDevice::init(cfg.name.c_str());
@@ -1505,10 +1711,14 @@ void startBle() {
   rx->setCallbacks(new RxCb());
   svc->start();
 
+#if C3_BTLINK
+  btLinkStart();
+#else
   BLEAdvertising *adv = BLEDevice::getAdvertising();
   adv->addServiceUUID(SVC_UUID_STR);
   adv->setScanResponse(true);
   BLEDevice::startAdvertising();
+#endif
 }
 #endif
 
@@ -1573,6 +1783,7 @@ void setup() {
   if (esp_reset_reason() == ESP_RST_BROWNOUT && cfg.wtx > 8.5) {
     cfg.wtx = 8.5;
     prefs.putFloat("wtx", 8.5);
+    if (cfg.lrtx > 9) { cfg.lrtx = 9; prefs.putInt("lrtx", 9); }
     brownoutFallback = true;
   }
 
@@ -1594,8 +1805,8 @@ void radioReport() {
   esp_wifi_get_channel(&ch, &sc);
   int peersSeen = 0;
   for (auto &p : peers) if (p.id && peerVia(p) != "lost") peersSeen++;
-  Serial.printf("[radio] board %s ch %u | ESP-NOW sent %lu failed %lu (%s) heard %lu | rejected %lu | boards seen %d | phones %d BT %d Wi-Fi | heap %u KB\n",
-                hexId(cfg.id).c_str(), ch, (unsigned long)enSent, (unsigned long)enFail,
+  Serial.printf("[radio] board %s ch %u link %d | BT-LR sent %lu heard %lu | ESP-NOW sent %lu failed %lu (%s) heard %lu | rejected %lu | boards seen %d | phones %d BT %d Wi-Fi | heap %u KB\n",
+                hexId(cfg.id).c_str(), ch, cfg.link, (unsigned long)btSent, (unsigned long)btHeard, (unsigned long)enSent, (unsigned long)enFail,
                 enFail ? esp_err_to_name(lastSendErr) : "ok", (unsigned long)enHeard, (unsigned long)rejected,
                 peersSeen, countKind(1), countKind(2), ESP.getFreeHeap() / 1024);
 }
@@ -1642,7 +1853,7 @@ void loop() {
 
     // other boards
     Pkt k;
-    while (xQueueReceive(pktQueue, &k, 0) == pdTRUE) processRaw(k.d, k.len, "espnow", k.rssi, IPAddress(), k.mac);
+    while (xQueueReceive(pktQueue, &k, 0) == pdTRUE) processRaw(k.d, k.len, k.via ? "bt" : "espnow", k.rssi, IPAddress(), k.mac);
     int n = udp.parsePacket();
     while (n > 0) {
       uint8_t buf[250];
@@ -1652,6 +1863,7 @@ void loop() {
     }
     linkTask();
     radarTask();
+    btLinkTask();
   }
 
   // delayed actions (after replying to the other board)

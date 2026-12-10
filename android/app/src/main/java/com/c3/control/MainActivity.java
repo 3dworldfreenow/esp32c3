@@ -455,6 +455,21 @@ public class MainActivity extends Activity {
         g.addView(setRow("hotspot name", "ssid", InputType.TYPE_CLASS_TEXT));
         g.addView(setRow("hotspot password (8+), - = open", "pass", InputType.TYPE_CLASS_TEXT));
 
+        g = group(s, "📶  Board-to-board link (all boards)");
+        g.addView(text("Auto listens on every link and uses the best one: Wi-Fi near → ESP-NOW → Bluetooth Long Range (S8). "
+                + "Bluetooth LR reaches furthest but is slow (text, sensors, commands; photos take long).", 12, false, DIM));
+        String[] linkNames = {"Auto (all links)", "Bluetooth Long Range (S8)", "ESP-NOW", "ESP-NOW Long Range"};
+        g.addView(row(
+                pill("This board", CARD2, TXT, v -> new AlertDialog.Builder(this).setTitle("Link mode - this board")
+                        .setItems(linkNames, (d, i) -> send("SET link " + i)).show()),
+                pill("ALL boards", BLUE, Color.WHITE, v -> new AlertDialog.Builder(this).setTitle("Link mode - all boards")
+                        .setItems(linkNames, (d, i) -> setOnAll("link", String.valueOf(i))).show())));
+        g.addView(row(
+                choice("BT LR power", new String[]{"0", "4", "9", "12", "15", "18", "20"}, null, "lrtx", " dBm"),
+                pill("BT LR power ALL", CARD2, TXT, v -> new AlertDialog.Builder(this).setTitle("BT Long Range power - all boards")
+                        .setItems(new String[]{"9 dBm", "15 dBm", "20 dBm (max)"}, (d, i) -> setOnAll("lrtx", new String[]{"9", "15", "20"}[i])).show())));
+        g.addView(text("BT LR power above 9 dBm needs a good 5 V supply; changes apply after Restart.", 12, false, DIM));
+
         g = group(s, "🔵  This board - Bluetooth & identity");
         g.addView(row(
                 choice("BLE TX", new String[]{"-12", "-9", "-6", "-3", "0", "3", "6", "9"}, null, "btx", " dBm"),
@@ -660,6 +675,9 @@ public class MainActivity extends Activity {
         switch (v) {
             case "wifi": return "Wi-Fi near";
             case "espnow": return "ESP-NOW";
+            case "bt": return "BT Long Range";
+            case "espnow+bt": return "ESP-NOW + BT LR";
+            case "bt-full": return "BT LR (busy)";
             case "relay": return "relayed";
             case "local": return "same board";
             case "lost": return "lost";
@@ -1106,6 +1124,8 @@ public class MainActivity extends Activity {
                 .append("\nTemp ").append(s.optDouble("temp")).append(" °C · RAM ").append(s.optInt("heap"))
                 .append(" KB · up ").append(s.optLong("up") / 60).append(" min · fw ").append(s.optString("fw"))
                 .append("\nRelayed ").append(s.optLong("relayed")).append(" · rejected ").append(s.optLong("rejected"))
+                .append("\nLink mode: ").append(new String[]{"Auto", "BT Long Range", "ESP-NOW", "ESP-NOW LR"}[Math.max(0, Math.min(3, s.optInt("link")))])
+                .append(s.optInt("btlink") == 1 ? " · BT LR " + s.optInt("lrtx") + " dBm: sent " + s.optLong("bts") + " heard " + s.optLong("bth") : " · BT LR off")
                 .append("\nESP-NOW radio: sent ").append(s.optLong("ens")).append(" · failed ").append(s.optLong("enf"))
                 .append(" · heard ").append(s.optLong("enh"))
                 .append(s.has("ens") && s.optLong("enh") == 0 && s.optLong("up") > 20 ? "  ⚠ hearing no other board" : "");
@@ -1166,7 +1186,7 @@ public class MainActivity extends Activity {
 
     void remoteControl(String id, String nick) {
         String[] items = {"Wi-Fi TX power", "Bluetooth TX power", "Wi-Fi mode", "Bluetooth Long Range", "Nickname",
-                "Restart board", "Passkey for this board (saved in app)"};
+                "Restart board", "Passkey for this board (saved in app)", "Board link mode", "BT LR power"};
         new AlertDialog.Builder(this).setTitle("Control " + boardLabel(id, nick)).setItems(items, (d, i) -> {
             switch (i) {
                 case 0: pickRemote(id, "wtx", new String[]{"2", "5", "8.5", "11", "13", "15", "17", "19.5", "20"}); break;
@@ -1176,6 +1196,8 @@ public class MainActivity extends Activity {
                 case 4: askText("Nickname for " + id, nick, v -> remote(id, "SET nick " + v)); break;
                 case 5: confirm("Restart board " + id + "?", () -> remote(id, "RESTART")); break;
                 case 6: askText("Passkey of board " + id, boardKey(id), v -> prefs.edit().putString("pk_" + id, v).apply()); break;
+                case 7: pickRemote(id, "link", new String[]{"0", "1", "2", "3"}); break;
+                case 8: pickRemote(id, "lrtx", new String[]{"9", "15", "20"}); break;
             }
         }).show();
     }
@@ -1193,6 +1215,22 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this).setTitle(title).setView(e)
                 .setPositiveButton("OK", (d, i) -> { String v = e.getText().toString().trim(); if (!v.isEmpty()) cb.on(v); })
                 .setNegativeButton("Cancel", null).show();
+    }
+
+    /** Change one setting on every board we can reach, then on this board. */
+    void setOnAll(String key, String value) {
+        if (!connected()) { toast("Not connected"); return; }
+        int n = 0;
+        if (lastStatus != null) {
+            JSONArray pa = lastStatus.optJSONArray("peers");
+            if (pa != null) for (int i = 0; i < pa.length(); i++) {
+                JSONObject p = pa.optJSONObject(i);
+                if (p != null && !"lost".equals(p.optString("via"))) { remote(p.optString("id"), "SET " + key + " " + value); n++; }
+            }
+        }
+        ui.postDelayed(() -> send("SET " + key + " " + value), n > 0 ? 2500 : 0);
+        toast("Setting " + key + " = " + value + " on " + (n + 1) + " boards");
+        log("SET " + key + " " + value + " on this board and " + n + " other boards");
     }
 
     void setNetkey(boolean all) {
