@@ -27,6 +27,11 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -36,6 +41,7 @@ import android.provider.Settings;
 import android.text.InputType;
 import android.view.View;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -45,52 +51,78 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
- * C3 Control - talks to the ESP32-C3 "C3_Control" firmware over Bluetooth LE.
- * One screen, no extra libraries.
+ * C3 Control v2
+ * Phone <-> ESP32 by Bluetooth (passkey) or Wi-Fi (TCP 8989 on the ESP hotspot).
+ * Chat with other boards; every message shows the route it took.
  */
 @SuppressLint("MissingPermission")
 public class MainActivity extends Activity {
 
-    // Must match the firmware
     static final UUID SVC = UUID.fromString("c3c30001-8989-4c3c-a000-00000000c3c3");
     static final UUID RX = UUID.fromString("c3c30002-8989-4c3c-a000-00000000c3c3");
     static final UUID TX = UUID.fromString("c3c30003-8989-4c3c-a000-00000000c3c3");
     static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
+    static final int APP_PORT = 8989;
 
     final Handler ui = new Handler(Looper.getMainLooper());
     SharedPreferences prefs;
 
+    // ---- Bluetooth ----
     BluetoothAdapter adapter;
     BluetoothLeScanner scanner;
     BluetoothDevice device;
     BluetoothGatt gatt;
     BluetoothGattCharacteristic rxChr;
-
     boolean scanning = false;
-    boolean ready = false;
+    boolean ready = false;          // Bluetooth link ready
     boolean userDisconnect = false;
-    int mtu = 23;
-    int rssi = 0;
-    int txPhy = 1, rxPhy = 1;
+    String switchTo = null;         // address of a nearer ESP32 to move to
+    int switchVotes = 0;
+    int mtu = 23, rssi = 0, txPhy = 1, rxPhy = 1;
+    final Map<String, int[]> seen = new HashMap<>();   // addr -> {rssi, time/1000}
+    final Map<String, String> seenName = new HashMap<>();
+    boolean pickScheduled = false;
+
+    // ---- Wi-Fi ----
+    final ExecutorService io = Executors.newSingleThreadExecutor();
+    volatile Socket tcpSock;
+    volatile OutputStream tcpOut;
+    volatile boolean tcpUp = false;
+    volatile String tcpHost = "";
 
     final StringBuilder inBuf = new StringBuilder();
     final ArrayDeque<Runnable> ops = new ArrayDeque<>();
     boolean opBusy = false;
 
-    // UI
+    int myBoard = 0;
+
+    // ---- UI ----
     LinearLayout root;
-    TextView tState, tPhone, tLink, tEsp, tLog;
+    TextView tState, tPhone, tLink, tEsp, tLog, tChat, tPeers;
     Button bConnect;
-    EditText eKey;
+    EditText eKey, eTo, eMsg;
+    CheckBox cAuto;
     final List<String> logLines = new ArrayList<>();
+    final List<String> chatLines = new ArrayList<>();
 
     // ================================================================
     //  Lifecycle
@@ -113,6 +145,8 @@ public class MainActivity extends Activity {
 
         showPhoneInfo();
         ui.postDelayed(poll, 1500);
+        ui.postDelayed(wifiProbe, 1000);
+        ui.postDelayed(nearestCheck, 3000);
     }
 
     @Override
@@ -121,6 +155,8 @@ public class MainActivity extends Activity {
         ui.removeCallbacksAndMessages(null);
         try { unregisterReceiver(pairRx); } catch (Exception ignored) { }
         stopScan();
+        closeTcp();
+        io.shutdownNow();
         if (gatt != null) { userDisconnect = true; gatt.disconnect(); gatt.close(); gatt = null; }
     }
 
@@ -144,12 +180,10 @@ public class MainActivity extends Activity {
     }
 
     @Override
-    public void onRequestPermissionsResult(int code, String[] p, int[] r) {
-        showPhoneInfo();
-    }
+    public void onRequestPermissionsResult(int code, String[] p, int[] r) { showPhoneInfo(); }
 
     // ================================================================
-    //  UI (built in code, no XML)
+    //  UI
     // ================================================================
     void buildUi() {
         ScrollView sv = new ScrollView(this);
@@ -160,20 +194,39 @@ public class MainActivity extends Activity {
         sv.addView(root);
         setContentView(sv);
 
-        TextView title = text("C3 Control", 22, true);
-        root.addView(title);
-
+        root.addView(text("C3 Control", 22, true));
         tState = text("Not connected", 16, true);
         tState.setTextColor(Color.rgb(255, 170, 0));
         root.addView(tState);
 
-        // --- connection ---
         eKey = edit(prefs.getString("key", "8989"), InputType.TYPE_CLASS_NUMBER);
         bConnect = btn("Connect", v -> onConnectClick());
-        root.addView(row(label("Passkey"), eKey, bConnect));
+        root.addView(row(text("Passkey", 14, false), eKey, bConnect));
+        cAuto = new CheckBox(this);
+        cAuto.setText("Auto-switch to nearest ESP32");
+        cAuto.setChecked(prefs.getBoolean("auto", true));
+        cAuto.setOnCheckedChangeListener((v, on) -> prefs.edit().putBoolean("auto", on).apply());
+        root.addView(cAuto);
+
+        // --- chat ---
+        section("Chat between boards");
+        tPeers = text("Boards: -", 14, false);
+        root.addView(tPeers);
+        eTo = edit(prefs.getString("to", ""), InputType.TYPE_CLASS_NUMBER);
+        eTo.setHint("to #");
+        eMsg = edit("", InputType.TYPE_CLASS_TEXT);
+        eMsg.setHint("message");
+        Button bSend = btn("Send", v -> sendChat());
+        LinearLayout r = new LinearLayout(this);
+        r.addView(eTo, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        r.addView(eMsg, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 3f));
+        r.addView(bSend, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f));
+        root.addView(r);
+        tChat = text("", 14, false);
+        root.addView(tChat);
 
         // --- phone ---
-        section("Phone Bluetooth");
+        section("Phone link");
         tPhone = text("", 14, false);
         root.addView(tPhone);
         tLink = text("Link: -", 14, false);
@@ -187,10 +240,11 @@ public class MainActivity extends Activity {
                 btn("Fast", v -> priority(BluetoothGatt.CONNECTION_PRIORITY_HIGH, "fast")),
                 btn("Normal", v -> priority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED, "normal")),
                 btn("Battery", v -> priority(BluetoothGatt.CONNECTION_PRIORITY_LOW_POWER, "low power"))));
-        root.addView(row(btn("Phone Bluetooth settings", v -> startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)))));
+        root.addView(row(btn("Bluetooth settings", v -> startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS))),
+                btn("Wi-Fi settings", v -> startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS)))));
 
         // --- ESP Wi-Fi ---
-        section("ESP32 Wi-Fi hotspot");
+        section("ESP32 Wi-Fi");
         root.addView(row(btn("Wi-Fi ON", v -> send("SET wifi 1")), btn("Wi-Fi OFF", v -> send("SET wifi 0")),
                 btn("Scan Wi-Fi", v -> send("SCAN"))));
         root.addView(row(
@@ -204,12 +258,15 @@ public class MainActivity extends Activity {
         ePass.setHint("password (8+), - = open");
         root.addView(row(ePass, btn("Set", v -> sendText("pass", ePass))));
 
-        // --- ESP Bluetooth ---
-        section("ESP32 Bluetooth");
+        // --- ESP Bluetooth / board ---
+        section("ESP32 Bluetooth & board");
         root.addView(row(
                 choice("BLE TX power", new String[]{"-12", "-9", "-6", "-3", "0", "3", "6", "9"}, null, "btx", " dBm"),
-                btn("Unpair all", v -> confirm("Remove all paired phones from the ESP32? You must also forget it in phone Bluetooth settings.", () -> send("UNPAIR"))),
+                btn("Unpair all", v -> confirm("Remove all paired phones from the ESP32? Also forget it in phone Bluetooth settings.", () -> send("UNPAIR"))),
                 btn("Restart", v -> send("RESTART"))));
+        EditText eId = edit("", InputType.TYPE_CLASS_NUMBER);
+        eId.setHint("board ID 1-200 (restart)");
+        root.addView(row(eId, btn("Set", v -> sendText("id", eId))));
         EditText eName = edit("", InputType.TYPE_CLASS_TEXT);
         eName.setHint("BLE name (restart)");
         root.addView(row(eName, btn("Set", v -> sendText("name", eName))));
@@ -217,14 +274,12 @@ public class MainActivity extends Activity {
         eNewKey.setHint("new passkey (0-999999)");
         root.addView(row(eNewKey, btn("Set", v -> sendText("key", eNewKey))));
 
-        // --- ESP status ---
         section("ESP32 status");
         tEsp = text("-", 14, false);
         tEsp.setTypeface(Typeface.MONOSPACE);
         root.addView(tEsp);
 
-        // --- console ---
-        section("Console");
+        section("Log (how data travels)");
         EditText eCmd = edit("GET", InputType.TYPE_CLASS_TEXT);
         root.addView(row(eCmd, btn("Send", v -> send(eCmd.getText().toString()))));
         tLog = text("", 12, false);
@@ -240,11 +295,6 @@ public class MainActivity extends Activity {
         t.setTextSize(sp);
         if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
         t.setPadding(0, dp(4), 0, dp(4));
-        return t;
-    }
-
-    TextView label(String s) {
-        TextView t = text(s, 14, false);
         return t;
     }
 
@@ -281,7 +331,6 @@ public class MainActivity extends Activity {
         return r;
     }
 
-    /** Button that opens a list; picking an item sends "SET key value". */
     Button choice(String name, String[] shown, String[] values, String key, String unit) {
         return btn(name, v -> {
             String[] items = new String[shown.length];
@@ -295,7 +344,7 @@ public class MainActivity extends Activity {
         String v = e.getText().toString().trim();
         if (v.isEmpty()) { toast("Type a value first"); return; }
         send("SET " + key + " " + v);
-        if (key.equals("name")) toast("Name is used after Restart");
+        if (key.equals("name") || key.equals("id")) toast("Press Restart to use it");
     }
 
     void confirm(String msg, Runnable r) {
@@ -304,46 +353,74 @@ public class MainActivity extends Activity {
                 .setNegativeButton("No", null).show();
     }
 
-    void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
+    void toast(String s) { ui.post(() -> Toast.makeText(this, s, Toast.LENGTH_SHORT).show()); }
 
     void log(String s) {
         ui.post(() -> {
             logLines.add(0, s);
-            while (logLines.size() > 40) logLines.remove(logLines.size() - 1);
+            while (logLines.size() > 60) logLines.remove(logLines.size() - 1);
             tLog.setText(String.join("\n", logLines));
+        });
+    }
+
+    void chat(String s) {
+        ui.post(() -> {
+            chatLines.add(0, s);
+            while (chatLines.size() > 60) chatLines.remove(chatLines.size() - 1);
+            tChat.setText(String.join("\n", chatLines));
         });
     }
 
     void state(String s) { ui.post(() -> tState.setText(s)); }
 
+    boolean connected() { return ready || tcpUp; }
+
+    String phoneLink() {
+        if (tcpUp && ready) return "Wi-Fi + Bluetooth";
+        if (tcpUp) return "Wi-Fi";
+        if (ready) return "Bluetooth";
+        return "none";
+    }
+
+    void updateState() {
+        if (tcpUp || ready) state("Connected to board #" + (myBoard > 0 ? myBoard : "?") + " by " + phoneLink());
+    }
+
     void showPhoneInfo() {
         if (adapter == null) { tPhone.setText("This phone has no Bluetooth"); return; }
-        String s = "Long Range (LE Coded): " + yes(adapter.isLeCodedPhySupported())
+        tPhone.setText("Long Range (LE Coded): " + yes(adapter.isLeCodedPhySupported())
                 + "\n2M speed: " + yes(adapter.isLe2MPhySupported())
-                + "\nExtended advertising: " + yes(adapter.isLeExtendedAdvertisingSupported())
-                + "\nBluetooth on: " + yes(adapter.isEnabled());
-        tPhone.setText(s);
+                + "\nBluetooth on: " + yes(adapter.isEnabled()));
     }
 
     static String yes(boolean b) { return b ? "YES" : "NO"; }
 
-    static String phyName(int p) {
-        return p == 1 ? "1M" : p == 2 ? "2M" : p == 3 ? "LR (Coded)" : "?";
+    static String phyName(int p) { return p == 1 ? "1M" : p == 2 ? "2M" : p == 3 ? "LR (Coded)" : "?"; }
+
+    static String viaName(String v) {
+        switch (v) {
+            case "wifi": return "Wi-Fi (near)";
+            case "espnow": return "ESP-NOW (far)";
+            case "lost": return "lost";
+            case "off": return "radio off";
+            default: return v;
+        }
     }
 
     void showLink() {
-        ui.post(() -> tLink.setText(ready
-                ? "Link: RSSI " + rssi + " dBm | TX " + phyName(txPhy) + " | RX " + phyName(rxPhy) + " | MTU " + mtu
-                : "Link: -"));
+        ui.post(() -> tLink.setText("Phone link: " + phoneLink()
+                + (tcpUp ? "\nWi-Fi: " + tcpHost + ":" + APP_PORT : "")
+                + (ready ? "\nBluetooth: RSSI " + rssi + " dBm | TX " + phyName(txPhy) + " | RX " + phyName(rxPhy) + " | MTU " + mtu : "")));
     }
 
     // ================================================================
-    //  Connect / scan
+    //  Bluetooth: scan, pick nearest, pair, connect
     // ================================================================
     void onConnectClick() {
         prefs.edit().putString("key", eKey.getText().toString().trim()).apply();
         if (gatt != null || scanning) {
             userDisconnect = true;
+            switchTo = null;
             stopScan();
             if (gatt != null) gatt.disconnect();
             else state("Not connected");
@@ -355,27 +432,26 @@ public class MainActivity extends Activity {
     }
 
     void startScan() {
-        if (adapter == null) return;
+        if (adapter == null || scanning) return;
         if (!hasPermissions()) { askPermissions(); return; }
-        if (!adapter.isEnabled()) {
-            startActivity(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE));
-            return;
-        }
+        if (!adapter.isEnabled()) { startActivity(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)); return; }
         scanner = adapter.getBluetoothLeScanner();
         if (scanner == null) return;
         ScanFilter filter = new ScanFilter.Builder().setServiceUuid(new ParcelUuid(SVC)).build();
         ScanSettings set = new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build();
         scanning = true;
         scanner.startScan(Collections.singletonList(filter), set, scanCb);
-        state("Searching for ESP32...");
-        ui.post(() -> bConnect.setText("Stop"));
-        ui.postDelayed(scanTimeout, 15000);
+        if (gatt == null) {
+            state("Searching for ESP32...");
+            ui.post(() -> bConnect.setText("Stop"));
+            ui.postDelayed(scanTimeout, 15000);
+        }
     }
 
     final Runnable scanTimeout = () -> {
-        if (scanning) {
+        if (scanning && gatt == null) {
             stopScan();
-            state("ESP32 not found - is it powered?");
+            state(tcpUp ? "No Bluetooth ESP32 found (Wi-Fi link active)" : "ESP32 not found - is it powered?");
             bConnect.setText("Connect");
         }
     };
@@ -391,17 +467,79 @@ public class MainActivity extends Activity {
     final ScanCallback scanCb = new ScanCallback() {
         @Override
         public void onScanResult(int type, ScanResult r) {
-            if (!scanning) return;
-            stopScan();
-            device = r.getDevice();
-            log("Found " + device.getName() + " " + device.getAddress() + " RSSI " + r.getRssi());
-            ui.post(() -> bondThenConnect());
+            String a = r.getDevice().getAddress();
+            synchronized (seen) {
+                seen.put(a, new int[]{r.getRssi(), (int) (System.currentTimeMillis() / 1000)});
+                String n = r.getDevice().getName();
+                if (n != null) seenName.put(a, n);
+            }
+            if (gatt == null && !pickScheduled) {
+                pickScheduled = true;
+                ui.postDelayed(pickNearest, 1500);   // collect a moment, then take the strongest
+            }
         }
 
         @Override
         public void onScanFailed(int code) {
             scanning = false;
-            state("Scan failed (" + code + ")");
+            log("Bluetooth scan failed (" + code + ")");
+        }
+    };
+
+    /** Best (strongest) ESP32 seen in the last 5 s, except the one we use now. */
+    String bestOther(int[] outRssi) {
+        String best = null;
+        int bestR = -999, now = (int) (System.currentTimeMillis() / 1000);
+        String cur = device != null && gatt != null ? device.getAddress() : "";
+        synchronized (seen) {
+            for (Map.Entry<String, int[]> e : seen.entrySet()) {
+                if (e.getKey().equals(cur) || now - e.getValue()[1] > 5) continue;
+                if (e.getValue()[0] > bestR) { bestR = e.getValue()[0]; best = e.getKey(); }
+            }
+        }
+        if (outRssi != null) outRssi[0] = bestR;
+        return best;
+    }
+
+    final Runnable pickNearest = () -> {
+        pickScheduled = false;
+        if (gatt != null) return;
+        int[] r = new int[1];
+        String a = bestOther(r);
+        if (a == null) return;
+        ui.removeCallbacks(scanTimeout);
+        if (!cAuto.isChecked()) stopScan();
+        device = adapter.getRemoteDevice(a);
+        log("Nearest ESP32: " + name(a) + " " + r[0] + " dBm");
+        bondThenConnect();
+    };
+
+    String name(String addr) {
+        synchronized (seen) {
+            String n = seenName.get(addr);
+            return n != null ? n : addr;
+        }
+    }
+
+    /** While connected: move to another ESP32 if it is clearly stronger (10 dB, twice in a row). */
+    final Runnable nearestCheck = new Runnable() {
+        @Override
+        public void run() {
+            if (cAuto.isChecked() && ready && gatt != null && switchTo == null) {
+                if (!scanning) startScan();
+                int[] r = new int[1];
+                String a = bestOther(r);
+                if (a != null && r[0] > rssi + 10) {
+                    if (++switchVotes >= 2) {
+                        log("Switching to nearer " + name(a) + " (" + r[0] + " dBm vs " + rssi + " dBm)");
+                        chat("-- moving to nearer board " + name(a));
+                        switchTo = a;
+                        userDisconnect = true;
+                        gatt.disconnect();
+                    }
+                } else switchVotes = 0;
+            }
+            ui.postDelayed(this, 3000);
         }
     };
 
@@ -410,13 +548,13 @@ public class MainActivity extends Activity {
             connect();
         } else {
             state("Pairing (passkey " + key() + ")...");
-            if (!device.createBond()) connect();   // fall back: pairing starts on first secure access
+            if (!device.createBond()) connect();
         }
     }
 
     void connect() {
         if (gatt != null) return;
-        state("Connecting...");
+        state("Connecting to " + name(device.getAddress()) + "...");
         gatt = device.connectGatt(this, false, gattCb, BluetoothDevice.TRANSPORT_LE, BluetoothDevice.PHY_LE_1M_MASK);
     }
 
@@ -425,13 +563,11 @@ public class MainActivity extends Activity {
         return k.isEmpty() ? "8989" : k;
     }
 
-    /** Fills in the passkey automatically when the ESP32 asks for it. */
     final BroadcastReceiver pairRx = new BroadcastReceiver() {
         @Override
         public void onReceive(Context c, Intent i) {
             BluetoothDevice d = i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
             if (d == null || device == null || !d.getAddress().equals(device.getAddress())) return;
-
             if (BluetoothDevice.ACTION_PAIRING_REQUEST.equals(i.getAction())) {
                 log("Pairing request - sending passkey " + key());
                 try {
@@ -455,7 +591,91 @@ public class MainActivity extends Activity {
     };
 
     // ================================================================
-    //  GATT operation queue (Android allows only one at a time)
+    //  Wi-Fi: phone joined an ESP32 hotspot -> TCP to x.x.x.1:8989
+    // ================================================================
+    final Runnable wifiProbe = new Runnable() {
+        @Override
+        public void run() {
+            if (!tcpUp) io.execute(() -> tryTcp());
+            ui.postDelayed(this, 4000);
+        }
+    };
+
+    @SuppressWarnings("deprecation")
+    void tryTcp() {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) return;
+        for (Network n : cm.getAllNetworks()) {
+            NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+            if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue;
+            LinkProperties lp = cm.getLinkProperties(n);
+            if (lp == null) continue;
+            for (LinkAddress la : lp.getLinkAddresses()) {
+                InetAddress a = la.getAddress();
+                if (!(a instanceof Inet4Address)) continue;
+                byte[] b = a.getAddress();
+                String gw = (b[0] & 255) + "." + (b[1] & 255) + "." + (b[2] & 255) + ".1";
+                try {
+                    Socket s = n.getSocketFactory().createSocket();
+                    s.connect(new InetSocketAddress(gw, APP_PORT), 1500);
+                    s.setTcpNoDelay(true);
+                    tcpSock = s;
+                    tcpOut = s.getOutputStream();
+                    tcpHost = gw;
+                    tcpUp = true;
+                    log("Wi-Fi link up: phone -> " + gw + ":" + APP_PORT);
+                    showLink();
+                    startTcpReader(s);
+                    tcpWrite("GET");
+                    return;
+                } catch (Exception ignored) {
+                    // not an ESP32 hotspot
+                }
+            }
+        }
+    }
+
+    void startTcpReader(Socket s) {
+        new Thread(() -> {
+            try {
+                BufferedReader r = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+                String line;
+                while ((line = r.readLine()) != null) {
+                    final String l = line.trim();
+                    if (!l.isEmpty()) ui.post(() -> handleLine(l, "Wi-Fi"));
+                }
+            } catch (Exception ignored) { }
+            if (s == tcpSock) {
+                closeTcp();
+                log("Wi-Fi link down");
+            }
+        }).start();
+    }
+
+    void tcpWrite(String cmd) {
+        try {
+            OutputStream o = tcpOut;
+            if (o == null) return;
+            o.write((cmd + "\n").getBytes(StandardCharsets.UTF_8));
+            o.flush();
+        } catch (Exception e) {
+            closeTcp();
+            log("Wi-Fi send failed");
+        }
+    }
+
+    void closeTcp() {
+        tcpUp = false;
+        tcpOut = null;
+        Socket s = tcpSock;
+        tcpSock = null;
+        if (s != null) try { s.close(); } catch (Exception ignored) { }
+        showLink();
+        updateState();
+    }
+
+    // ================================================================
+    //  Sending (Wi-Fi first, else Bluetooth)
     // ================================================================
     void enqueue(Runnable r) {
         synchronized (ops) { ops.add(r); }
@@ -477,17 +697,17 @@ public class MainActivity extends Activity {
         next();
     }
 
-    void resetOps() {
-        synchronized (ops) { ops.clear(); opBusy = false; }
-    }
+    void resetOps() { synchronized (ops) { ops.clear(); opBusy = false; } }
 
     void send(String cmd) {
-        cmd = cmd.trim();
+        cmd = cmd.trim().replace('\n', ' ');
         if (cmd.isEmpty()) return;
-        if (!ready || gatt == null || rxChr == null) { toast("Not connected"); return; }
-        final byte[] data = cmd.getBytes(StandardCharsets.UTF_8);
-        final String shown = cmd;
-        if (!cmd.equals("GET")) log("> " + shown);
+        if (!connected()) { toast("Not connected"); return; }
+        final String c = cmd;
+        if (!c.equals("GET")) log("> " + c + "   [phone -> ESP by " + (tcpUp ? "Wi-Fi" : "Bluetooth") + "]");
+        if (tcpUp) { io.execute(() -> tcpWrite(c)); return; }
+        if (gatt == null || rxChr == null) return;
+        final byte[] data = c.getBytes(StandardCharsets.UTF_8);
         enqueue(() -> {
             boolean ok;
             if (gatt == null) { opDone(); return; }
@@ -499,37 +719,46 @@ public class MainActivity extends Activity {
                 rxChr.setValue(data);
                 ok = gatt.writeCharacteristic(rxChr);
             }
-            if (!ok) { log("write failed: " + shown); opDone(); }
+            if (!ok) { log("Bluetooth write failed: " + c); opDone(); }
         });
     }
 
+    void sendChat() {
+        String to = eTo.getText().toString().trim();
+        String m = eMsg.getText().toString().trim();
+        if (to.isEmpty()) { toast("Type the board # to send to (0 = all)"); return; }
+        if (m.isEmpty()) return;
+        if (!connected()) { toast("Not connected"); return; }
+        prefs.edit().putString("to", to).apply();
+        chat("me -> #" + to + ": " + m);
+        send("MSG " + to + " " + m);
+        eMsg.setText("");
+    }
+
     void setPhy(int mask, int option, int espPhy) {
-        if (gatt == null || !ready) { toast("Not connected"); return; }
+        if (gatt == null || !ready) { toast("Bluetooth not connected"); return; }
         if (mask == BluetoothDevice.PHY_LE_CODED_MASK && !adapter.isLeCodedPhySupported()) {
             toast("This phone does not support Long Range");
             return;
         }
         gatt.setPreferredPhy(mask, mask, option);
         send("SET phy " + espPhy);
-        log("Asked for " + phyName(espPhy) + (option == BluetoothDevice.PHY_OPTION_S8 ? " S8" : option == BluetoothDevice.PHY_OPTION_S2 ? " S2" : ""));
+        log("Asked for " + phyName(espPhy));
     }
 
     void priority(int p, String name) {
-        if (gatt == null || !ready) { toast("Not connected"); return; }
+        if (gatt == null || !ready) { toast("Bluetooth not connected"); return; }
         log("Connection priority: " + name + (gatt.requestConnectionPriority(p) ? "" : " (refused)"));
     }
 
-    /** Every 1.5 s: read RSSI; every 4.5 s: ask ESP for status. */
     int pollCount = 0;
     final Runnable poll = new Runnable() {
         @Override
         public void run() {
             if (ready && gatt != null) {
-                enqueue(() -> {
-                    if (gatt == null || !gatt.readRemoteRssi()) opDone();
-                });
-                if (pollCount++ % 3 == 0) send("GET");
+                enqueue(() -> { if (gatt == null || !gatt.readRemoteRssi()) opDone(); });
             }
+            if (connected() && pollCount++ % 3 == 0) send("GET");
             ui.postDelayed(this, 1500);
         }
     };
@@ -551,14 +780,24 @@ public class MainActivity extends Activity {
                 if (g == gatt) gatt = null;
                 rxChr = null;
                 showLink();
+                log("Bluetooth disconnected, status " + status);
+                if (switchTo != null) {
+                    String a = switchTo;
+                    switchTo = null;
+                    switchVotes = 0;
+                    userDisconnect = false;
+                    ui.postDelayed(() -> {
+                        device = adapter.getRemoteDevice(a);
+                        bondThenConnect();
+                    }, 500);
+                    return;
+                }
                 String why = (status == 5 || status == 137 || status == 15)
                         ? " (security error - forget the device in phone Bluetooth settings and pair again)" : "";
-                state("Disconnected" + why);
-                log("Disconnected, status " + status);
+                state(tcpUp ? "Bluetooth off, Wi-Fi link still on" : "Disconnected" + why);
                 ui.post(() -> bConnect.setText("Connect"));
                 if (!userDisconnect) {
-                    log("Reconnecting in 3 s...");
-                    ui.postDelayed(() -> { if (gatt == null && !userDisconnect) startScan(); }, 3000);
+                    ui.postDelayed(() -> { if (gatt == null && !userDisconnect) { stopScan(); startScan(); } }, 3000);
                 }
             }
         }
@@ -576,7 +815,6 @@ public class MainActivity extends Activity {
             rxChr = s.getCharacteristic(RX);
             BluetoothGattCharacteristic tx = s.getCharacteristic(TX);
             if (rxChr == null || tx == null) { state("Wrong firmware"); g.disconnect(); return; }
-
             g.setCharacteristicNotification(tx, true);
             BluetoothGattDescriptor d = tx.getDescriptor(CCCD);
             if (d != null) {
@@ -589,10 +827,11 @@ public class MainActivity extends Activity {
                 });
             }
             ready = true;
-            state("Connected to " + device.getName());
+            log("Bluetooth link up: phone -> " + name(device.getAddress()));
             g.readPhy();
             send("GET");
             showLink();
+            updateState();
         }
 
         @Override
@@ -616,7 +855,7 @@ public class MainActivity extends Activity {
         @Override
         public void onPhyUpdate(BluetoothGatt g, int tx, int rx, int status) {
             txPhy = tx; rxPhy = rx;
-            log("PHY now TX " + phyName(tx) + " / RX " + phyName(rx));
+            log("Bluetooth PHY now TX " + phyName(tx) + " / RX " + phyName(rx));
             showLink();
         }
 
@@ -626,24 +865,19 @@ public class MainActivity extends Activity {
             showLink();
         }
 
-        // Android 13+
         @Override
         public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c, byte[] value) {
-            onData(value);
+            onBleData(value);
         }
 
-        // Android 8 - 12
         @Override
         @SuppressWarnings("deprecation")
         public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c) {
-            onData(c.getValue());
+            onBleData(c.getValue());
         }
     };
 
-    // ================================================================
-    //  Replies from the ESP32 (JSON lines)
-    // ================================================================
-    void onData(byte[] v) {
+    void onBleData(byte[] v) {
         if (v == null) return;
         synchronized (inBuf) {
             inBuf.append(new String(v, StandardCharsets.UTF_8));
@@ -651,21 +885,50 @@ public class MainActivity extends Activity {
             while ((nl = inBuf.indexOf("\n")) >= 0) {
                 String line = inBuf.substring(0, nl).trim();
                 inBuf.delete(0, nl + 1);
-                if (!line.isEmpty()) ui.post(() -> handleLine(line));
+                // the same reply also comes over Wi-Fi when both links are up
+                if (!line.isEmpty() && !tcpUp) ui.post(() -> handleLine(line, "Bluetooth"));
             }
             if (inBuf.length() > 4000) inBuf.setLength(0);
         }
     }
 
-    void handleLine(String line) {
+    // ================================================================
+    //  Replies from the ESP32
+    // ================================================================
+    void handleLine(String line, String phoneVia) {
         try {
             JSONObject o = new JSONObject(line);
-            String t = o.optString("t");
-            switch (t) {
+            switch (o.optString("t")) {
                 case "st": showStatus(o); break;
                 case "scan": showScan(o); break;
                 case "err": log("ESP error: " + o.optString("msg")); toast(o.optString("msg")); break;
                 case "msg": log("ESP: " + o.optString("msg")); break;
+                case "chat": {
+                    int from = o.optInt("from");
+                    chat("#" + from + (o.optInt("to") == 0 ? " (to all)" : "") + ": " + o.optString("text"));
+                    log("<- msg " + o.optInt("mid") + " from #" + from + ": board #" + from + " -> "
+                            + viaName(o.optString("via")) + rssiTxt(o) + " -> board #" + myBoard
+                            + " -> phone by " + phoneVia);
+                    break;
+                }
+                case "sent": {
+                    log("-> msg " + o.optInt("mid") + ": phone -> board #" + myBoard + " -> "
+                            + viaName(o.optString("via")) + " -> #" + o.optInt("to") + " ... waiting");
+                    break;
+                }
+                case "ack": {
+                    String r = "delivered to #" + o.optInt("from") + " in " + o.optLong("ms") + " ms ("
+                            + viaName(o.optString("via")) + rssiTxt(o) + ")";
+                    chat("   ✓ " + r);
+                    log("OK msg " + o.optInt("mid") + " " + r);
+                    break;
+                }
+                case "link": {
+                    String s = "Board #" + o.optInt("peer") + " link: " + viaName(o.optString("via")) + rssiTxt(o);
+                    chat("-- " + s);
+                    log(s);
+                    break;
+                }
                 default: log(line);
             }
         } catch (Exception e) {
@@ -673,19 +936,28 @@ public class MainActivity extends Activity {
         }
     }
 
+    static String rssiTxt(JSONObject o) {
+        int r = o.optInt("rssi", 0);
+        return r != 0 ? ", " + r + " dBm" : "";
+    }
+
     void showStatus(JSONObject o) {
+        myBoard = o.optInt("id", 0);
+        updateState();
         String[] modes = {"802.11b", "802.11b/g", "802.11b/g/n"};
         int wm = o.optInt("wmode", 2);
         StringBuilder s = new StringBuilder();
         boolean wifi = o.optInt("wifi") == 1;
+        s.append("Board ID  : #").append(myBoard).append('\n');
         s.append("Wi-Fi     : ").append(wifi ? "ON" : "OFF").append('\n');
         if (wifi) {
-            s.append("Hotspot   : ").append(o.optString("ssid")).append(o.optInt("open") == 1 ? " (open)" : "").append('\n');
+            s.append("Hotspot   : ").append(o.optString("ssid")).append(o.optInt("open") == 1 ? " (open)" : "")
+                    .append("  ").append(o.optString("ip")).append('\n');
             s.append("Channel   : ").append(o.optInt("ch")).append('\n');
             s.append("TX power  : ").append(o.optDouble("wtx")).append(" dBm\n");
             s.append("Mode      : ").append(wm >= 0 && wm < 3 ? modes[wm] : "?").append('\n');
             JSONArray cl = o.optJSONArray("cl");
-            s.append("Clients   : ");
+            s.append("Phones    : ");
             if (cl == null || cl.length() == 0) s.append("none");
             else for (int i = 0; i < cl.length(); i++) s.append(cl.optInt(i)).append(" dBm  ");
             s.append('\n');
@@ -693,17 +965,29 @@ public class MainActivity extends Activity {
         s.append("BLE name  : ").append(o.optString("name")).append('\n');
         s.append("BLE TX    : ").append(o.optInt("btx")).append(" dBm\n");
         s.append("Passkey   : ").append(o.optLong("key")).append('\n');
-        if (o.has("txphy")) {
-            s.append("ESP PHY   : TX ").append(phyName(o.optInt("txphy")))
-                    .append(" / RX ").append(phyName(o.optInt("rxphy"))).append('\n');
-        }
         s.append("Temp      : ").append(o.optDouble("temp")).append(" C\n");
         s.append("Free RAM  : ").append(o.optInt("heap")).append(" KB\n");
         s.append("Uptime    : ").append(o.optLong("up")).append(" s\n");
         s.append("Firmware  : ").append(o.optString("fw"));
         tEsp.setText(s.toString());
 
-        // keep the app's passkey in sync with the board
+        // other boards
+        JSONArray pa = o.optJSONArray("peers");
+        StringBuilder p = new StringBuilder("This board: #" + myBoard + "\nOther boards: ");
+        int firstPeer = 0;
+        if (pa == null || pa.length() == 0) p.append("none seen yet");
+        else {
+            for (int i = 0; i < pa.length(); i++) {
+                JSONObject q = pa.optJSONObject(i);
+                if (q == null) continue;
+                if (firstPeer == 0 && !"lost".equals(q.optString("via"))) firstPeer = q.optInt("id");
+                p.append("\n  #").append(q.optInt("id")).append("  ").append(viaName(q.optString("via")));
+                if (!"lost".equals(q.optString("via"))) p.append("  ").append(q.optInt("rssi")).append(" dBm");
+            }
+        }
+        tPeers.setText(p.toString());
+        if (eTo.getText().toString().trim().isEmpty() && firstPeer > 0) eTo.setText(String.valueOf(firstPeer));
+
         String k = String.valueOf(o.optLong("key", 8989));
         if (!k.equals(eKey.getText().toString().trim()) && !eKey.hasFocus()) {
             eKey.setText(k);

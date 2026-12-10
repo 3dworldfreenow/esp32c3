@@ -1,59 +1,85 @@
 # ESP32-C3 SuperMini – C3 Control
 
-Control an ESP32-C3 SuperMini from an Android phone over Bluetooth, plus a Wi-Fi hotspot test page.
+Phones chat through ESP32-C3 SuperMini boards, and control them, from an Android app.
+
+```
+Phone A --(Bluetooth or Wi-Fi)--> ESP #1 --(Wi-Fi near / ESP-NOW far)--> ESP #2 --(Bluetooth or Wi-Fi)--> Phone B
+```
 
 ## Download
 
-**Releases → `latest`** has the newest builds (made automatically by GitHub Actions on every push):
+**Releases → `latest`** (built automatically by GitHub Actions on every push):
 
 - `C3Control.apk` – Android app (Android 8.0+)
-- `C3_Control-firmware.bin` – ready-made firmware image (flash at address `0x0`)
+- `C3_Control-firmware.bin` – firmware image with **ID 1** (flash at `0x0`; change the ID later from the app)
 
 ## Folders
 
 | Folder | What it is |
 |---|---|
-| `firmware/C3_Control` | Main firmware: Bluetooth control (passkey **8989**) + Wi-Fi hotspot web page |
-| `firmware/C3_Antenna_Test` | Simple Wi-Fi signal (RSSI) logger for antenna testing, with optional 0.91" OLED |
+| `firmware/C3_Control` | Main firmware: Bluetooth (passkey **8989**), Wi-Fi hotspot, board-to-board link, chat |
+| `firmware/C3_Antenna_Test` | Simple Wi-Fi signal (RSSI) logger for antenna tests, optional 0.91" OLED |
 | `android` | Android app source (Java, no extra libraries) |
 
-## Firmware – Arduino IDE settings
+## Firmware – Arduino IDE
 
-- Boards Manager: **esp32 by Espressif 4.0.0 or newer** (the Bluetooth library changed in 4.0)
-- Board: **MakerGO ESP32 C3 SuperMini**
-- USB CDC On Boot: **Enabled**
-- Partition Scheme: **Huge APP (3MB No OTA/1MB SPIFFS)**
+1. Set a different `DEVICE_ID` at the top of `C3_Control.ino` for each board (1, 2, 3 …).
+2. Boards Manager: **esp32 by Espressif 4.0.0 or newer**
+3. Board: **MakerGO ESP32 C3 SuperMini**, USB CDC On Boot: **Enabled**,
+   Partition Scheme: **Huge APP (3MB No OTA/1MB SPIFFS)**
 
 If upload fails: hold **BOOT**, tap **RST**, release BOOT, upload again.
 
-## Using it
+Each board then has:
 
-1. Flash the firmware, install the app.
-2. In the app, check the passkey (default `8989`) and tap **Connect**.
-   The app tries to fill in the passkey by itself; if Android shows a popup, type the passkey there.
-3. Control from the phone:
-   - **Phone Bluetooth**: link speed 1M / 2M / Long Range (S2, S8), connection priority, live RSSI
-   - **ESP32 Wi-Fi**: on/off, TX power, mode (802.11b for range), channel, hotspot name and password, Wi-Fi scan
-   - **ESP32 Bluetooth**: TX power, name, passkey, unpair all, restart
+| | Board #1 | Board #2 |
+|---|---|---|
+| Bluetooth name | `C3-1` | `C3-2` |
+| Hotspot | `C3-1` / `12345678` | `C3-2` / `12345678` |
+| Web page / app Wi-Fi | http://192.168.11.1 | http://192.168.12.1 |
 
-The Wi-Fi hotspot (`C3-Tester`, password `12345678`) also has a tiny web page at http://192.168.4.1.
+## How the links work
 
-### Notes
+- **Phone ↔ its board**: Bluetooth (long range, passkey) or Wi-Fi (join the board's hotspot – faster).
+  The app uses Wi-Fi automatically when the phone is on a board's hotspot, otherwise Bluetooth.
+- **Board ↔ board**:
+  - **ESP-NOW** (far): always on, every board says hello every 2 s.
+  - **Wi-Fi (near)**: when another board is stronger than −65 dBm, the board with the higher ID joins the
+    lower ID's hotspot; it drops back to ESP-NOW below −80 dBm.
+  - All boards must use the **same channel and hotspot password**.
+- **Auto-switch**: with "Auto-switch to nearest ESP32" on, the app moves its Bluetooth link to a board that is
+  10 dB stronger than the current one.
 
-- **Long Range** needs a phone that supports *LE Coded PHY* – the app shows YES/NO. The phone connects normally first, then switches to Long Range.
-- Android apps cannot change the phone's own Bluetooth transmit power; the app changes the *link* settings instead.
-- After changing the passkey or using **Unpair all**, forget `C3-Control` in the phone's Bluetooth settings and connect again.
+The app's **Log** shows each message's route, e.g.
+
+```
+-> msg 5: phone -> board #1 -> ESP-NOW (far) -> #2 ... waiting
+OK msg 5 delivered to #2 in 38 ms (ESP-NOW (far), -71 dBm)
+<- msg 3 from #2: board #2 -> Wi-Fi (near), -48 dBm -> board #1 -> phone by Bluetooth
+```
+
+## Notes
+
+- **Long Range Bluetooth** needs a phone with *LE Coded PHY* (the app shows YES/NO).
+- Android apps cannot change the phone's own Bluetooth transmit power; the app changes the link settings.
+- After changing the passkey or **Unpair all**, forget the board in phone Bluetooth settings and connect again.
 - India allows max 4 W (36 dBm) EIRP on 2.4 GHz – keep TX power low with high-gain antennas.
 
-## Bluetooth commands
-
-The firmware accepts text commands on characteristic `c3c30002-8989-4c3c-a000-00000000c3c3`
-and answers with JSON lines on `c3c30003-…` (service `c3c30001-…`):
+## Commands (Bluetooth write or TCP line on port 8989)
 
 ```
-GET
-SET wifi 0|1        SET wtx 2..20       SET wmode 0|1|2     SET ch 1..13
-SET ssid <name>     SET pass <8+ chars or ->
-SET btx -12..9      SET name <name>     SET key 0..999999   SET phy 1|2|3
-SCAN                UNPAIR              RESTART
+GET                       status (JSON)
+MSG <id> <text>           chat to board <id>, 0 = all
+SET wifi 0|1  wtx 2..20  wmode 0|1|2  ch 1..13  ssid <name>  pass <8+ or ->
+SET btx -12..9  name <name>  key 0..999999  phy 1|2|3  id 1..200
+SCAN   UNPAIR   RESTART
 ```
+
+Replies are JSON lines: `st` status, `chat`, `sent`, `ack`, `link`, `scan`, `msg`, `err`.
+
+## Next steps
+
+1. ~~Device ID, board-to-board link, text chat, auto-switch~~ (done)
+2. Image sending
+3. Push-to-talk voice
+4. Experimental low-res video (near Wi-Fi link only)
