@@ -1420,16 +1420,25 @@ public class MainActivity extends Activity {
             BluetoothDevice d = i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
             if (d == null || device == null || !d.getAddress().equals(device.getAddress())) return;
             if (BluetoothDevice.ACTION_PAIRING_REQUEST.equals(i.getAction())) {
-                log("Pairing request - sending passkey " + key());
-                try {
-                    if (d.setPin(key().getBytes(StandardCharsets.UTF_8)) && isOrderedBroadcast()) abortBroadcast();
-                } catch (Exception e) { log("Auto passkey failed - type " + key() + " in the popup"); }
+                int variant = i.getIntExtra(BluetoothDevice.EXTRA_PAIRING_VARIANT, -1);
+                boolean auto = prefs.getBoolean("autoPin", true);
+                // Only the classic PIN request (variant 0) can be answered with setPin().
+                // Bluetooth LE passkey entry must go through Android's own popup, so leave it visible.
+                if (auto && variant == BluetoothDevice.PAIRING_VARIANT_PIN) {
+                    log("Pairing request (PIN) - sending passkey " + key());
+                    try { d.setPin(key().getBytes(StandardCharsets.UTF_8)); }
+                    catch (Exception e) { log("Auto passkey failed - type " + key() + " in the popup"); }
+                } else {
+                    log("Pairing request (type " + variant + ") - type " + key() + " in the Android popup");
+                    toast("Type passkey " + key() + " in the pairing popup");
+                }
             } else if (BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(i.getAction())) {
                 int s = i.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, -1);
                 int prev = i.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, -1);
                 if (s == BluetoothDevice.BOND_BONDED) { log("Paired OK"); ui.postDelayed(() -> connect(), 500); }
                 else if (s == BluetoothDevice.BOND_NONE && prev == BluetoothDevice.BOND_BONDING) {
-                    state("Pairing failed - check passkey");
+                    prefs.edit().putBoolean("autoPin", false).apply();   // next time just show Android's popup
+                    state("Pairing failed - check passkey, then Connect again");
                     log("Pairing failed. Check passkey, or forget the board in phone Bluetooth settings.");
                     ui.post(() -> bConnect.setText("Connect"));
                 }
