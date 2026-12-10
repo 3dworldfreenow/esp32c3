@@ -169,7 +169,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.3"
+#define FW_VERSION "3.4"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -509,6 +509,9 @@ bool isBulk(const Frame &f) {
   return a < 0 || f.body.substring(a + 1, f.body.indexOf('|', a + 1)) != "0";
 }
 
+volatile uint32_t enSent = 0, enFail = 0, enHeard = 0;
+esp_err_t lastSendErr = ESP_OK;
+
 esp_err_t espNowSendRetry(const uint8_t *mac, const uint8_t *data, size_t n) {
   esp_err_t e = ESP_FAIL;
   for (int i = 0; i < 6; i++) {
@@ -516,6 +519,7 @@ esp_err_t espNowSendRetry(const uint8_t *mac, const uint8_t *data, size_t n) {
     if (e != ESP_ERR_ESPNOW_NO_MEM) break;
     delay(4);   // radio queue full - wait a moment
   }
+  if (e == ESP_OK) enSent++; else { enFail++; lastSendErr = e; }
   return e;
 }
 
@@ -633,6 +637,7 @@ String statusJson(int u) {
   j += ",\"web\":" + String(cfg.web ? 1 : 0);
   j += ",\"bo\":" + String(brownoutFallback ? 1 : 0);
   j += ",\"relayed\":" + String(relayed) + ",\"rejected\":" + String(rejected);
+  j += ",\"ens\":" + String(enSent) + ",\"enf\":" + String(enFail) + ",\"enh\":" + String(enHeard);
   j += ",\"users\":" + usersJson();
   j += ",\"peers\":" + peersJson();
   j += ",\"temp\":" + String(temperatureRead(), 1);
@@ -864,6 +869,7 @@ void onEspNowRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len)
   k.len = len;
   k.rssi = (info && info->rx_ctrl) ? info->rx_ctrl->rssi : 0;
   if (info && info->src_addr) memcpy(k.mac, info->src_addr, 6); else memset(k.mac, 0, 6);
+  enHeard++;
   xQueueSend(pktQueue, &k, 0);
 }
 
@@ -1562,7 +1568,22 @@ void setup() {
                 cfg.nick.c_str(), cfg.ssid.c_str(), APP_PORT, cfg.name.c_str(), (unsigned long)cfg.key);
 }
 
+void radioReport() {
+  static uint32_t last = 0;
+  if (millis() - last < 10000) return;
+  last = millis();
+  uint8_t ch = 0; wifi_second_chan_t sc;
+  esp_wifi_get_channel(&ch, &sc);
+  int peersSeen = 0;
+  for (auto &p : peers) if (p.id && peerVia(p) != "lost") peersSeen++;
+  Serial.printf("[radio] board %s ch %u | ESP-NOW sent %lu failed %lu (%s) heard %lu | rejected %lu | boards seen %d | phones %d BT %d Wi-Fi | heap %u KB\n",
+                hexId(cfg.id).c_str(), ch, (unsigned long)enSent, (unsigned long)enFail,
+                enFail ? esp_err_to_name(lastSendErr) : "ok", (unsigned long)enHeard, (unsigned long)rejected,
+                peersSeen, countKind(1), countKind(2), ESP.getFreeHeap() / 1024);
+}
+
 void loop() {
+  radioReport();
   // Bluetooth events and commands
   Ev e;
   while (xQueueReceive(evQueue, &e, 0) == pdTRUE) handleBleEvent(e);

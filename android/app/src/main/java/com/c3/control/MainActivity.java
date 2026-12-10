@@ -1105,7 +1105,10 @@ public class MainActivity extends Activity {
                 .append(" · BLE ").append(s.optInt("btx")).append(" dBm").append(s.optInt("blelr") == 1 ? " LR" : "")
                 .append("\nTemp ").append(s.optDouble("temp")).append(" °C · RAM ").append(s.optInt("heap"))
                 .append(" KB · up ").append(s.optLong("up") / 60).append(" min · fw ").append(s.optString("fw"))
-                .append("\nRelayed ").append(s.optLong("relayed")).append(" · rejected ").append(s.optLong("rejected"));
+                .append("\nRelayed ").append(s.optLong("relayed")).append(" · rejected ").append(s.optLong("rejected"))
+                .append("\nESP-NOW radio: sent ").append(s.optLong("ens")).append(" · failed ").append(s.optLong("enf"))
+                .append(" · heard ").append(s.optLong("enh"))
+                .append(s.has("ens") && s.optLong("enh") == 0 && s.optLong("up") > 20 ? "  ⚠ hearing no other board" : "");
         JSONArray us = s.optJSONArray("users");
         me.append("\nPhones: ");
         if (us == null || us.length() == 0) me.append("-");
