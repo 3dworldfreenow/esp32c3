@@ -170,7 +170,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.6"
+#define FW_VERSION "3.7"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -1427,10 +1427,89 @@ void bleDeleteBonds() { bleSec.deleteAllBonds(); }
 void bleDisconnect(uint16_t conn) { bleServer.disconnect(conn); }
 void bleStartAdv() { BLE.startAdvertising(); }
 void bleRequestPhy(uint16_t conn, int phy) { bleServer.setPhy(conn, (BLEPhy)phy, (BLEPhy)phy); }
-// Bluetooth Long Range board link is built for the core 3.x Bluetooth library (Bluedroid + BLE 5)
-bool btLinkReady() { return false; }
-bool btLinkQueue(const uint8_t *frame, size_t n) { return false; }
-void btLinkTask() { }
+// ---------------------------------------------------------------------------
+//  Bluetooth Long Range board link (core 4.x, NimBLE, BLE 5 Coded PHY = S8)
+//  Phones keep the normal advertising (reserved legacy set). Extended set 0
+//  sends our encrypted frames on Coded PHY; every board scans Coded PHY.
+// ---------------------------------------------------------------------------
+static bool btLinkOn4 = false;
+static uint32_t btLastUpdate4 = 0;
+struct BtFrame4 { uint8_t d[238]; uint8_t n; };
+static BtFrame4 btQ4[8];
+static int btQH4 = 0, btQC4 = 0;
+
+bool btLinkReady() { return btLinkOn4 && (cfg.link == 0 || cfg.link == 1); }
+
+bool btLinkQueue(const uint8_t *frame, size_t n) {
+  if (!btLinkOn4 || n > sizeof(BtFrame4::d) || btQC4 >= 8) return false;
+  BtFrame4 &b = btQ4[(btQH4 + btQC4) % 8];
+  memcpy(b.d, frame, n);
+  b.n = n;
+  btQC4++;
+  return true;
+}
+
+void btLinkTask() {
+  if (!btLinkOn4) return;
+  uint32_t now = millis();
+  if (btQC4 && now - btLastUpdate4 >= 70) {     // each frame stays on air ~3 advertising events
+    BtFrame4 &b = btQ4[btQH4];
+    BLEAdvertisementData d;
+    d.setManufacturerData(0xC3C3, b.d, b.n);
+    BLEAdvertising adv = BLE.getAdvertising();
+    if (adv.setExtAdvertisementData(0, d)) {
+      btSent++;
+      btQH4 = (btQH4 + 1) % 8;
+      btQC4--;
+    }
+    btLastUpdate4 = now;
+  }
+}
+
+void btLinkStart4() {
+  if (!(cfg.link == 0 || cfg.link == 1)) { Serial.println("[boot] Bluetooth: phones only (link mode without BT LR)"); return; }
+  BLEAdvertising adv = BLE.getAdvertising();
+  adv.setExtType(0, BLEAdvType::NonConnectable);
+  adv.setExtPhy(0, BLEPhy::PHY_Coded, BLEPhy::PHY_Coded);   // Long Range, S8 on the primary channels
+  adv.setExtTxPower(0, cfg.lrtx);                           // up to +20 dBm, chip picks nearest level
+  adv.setExtInterval(0, 0x20, 0x30);                        // 20-30 ms
+  adv.setExtSID(0, 1);
+  BLEAdvertisementData d;
+  const uint8_t idle[3] = {'C', '3', 0};
+  d.setManufacturerData(0xC3C3, idle, sizeof(idle));
+  adv.setExtAdvertisementData(0, d);
+  BTStatus st = adv.startExtended(0);
+  if (!st) { Serial.printf("[boot] BT LR board link could not start: %s\n", st.toString()); return; }
+
+  BLEScan scan = BLE.getScan();
+  scan.setActiveScan(false);
+  scan.setFilterDuplicates(false);
+  scan.onResult([](const BLEAdvertisedDevice &dev) {
+    if (dev.isLegacyAdvertisement()) return;
+    size_t len = 0;
+    const uint8_t *m = dev.getManufacturerData(&len);
+    // company 0xC3C3 (little endian), then our frame starting with 'C','3',1
+    if (!m || len < 6 || m[0] != 0xC3 || m[1] != 0xC3 || m[2] != 'C' || m[3] != '3' || m[4] != 1) return;
+    size_t n = len - 2;
+    if (n > 250) return;
+    Pkt k;
+    memcpy(k.d, m + 2, n);
+    k.len = n;
+    k.rssi = dev.getRSSI();
+    memset(k.mac, 0, 6);
+    k.via = 1;
+    btHeard++;
+    xQueueSend(pktQueue, &k, 0);
+  });
+  BLEScan::ExtScanConfig coded;
+  coded.phy = BLEPhy::PHY_Coded;
+  coded.interval = 100;   // ms
+  coded.window = 60;      // ms - leaves air time for Wi-Fi and phones
+  st = scan.startExtended(0, &coded, nullptr);
+  if (!st) Serial.printf("[boot] BT LR scan could not start: %s\n", st.toString());
+  btLinkOn4 = true;
+  Serial.printf("[boot] Bluetooth: phones + Long Range board link (Coded PHY, %d dBm)\n", cfg.lrtx);
+}
 
 void startBle() {
   BTStatus st = BLE.begin(cfg.name);
@@ -1475,6 +1554,7 @@ void startBle() {
   adv.setScanResponse(true);
   adv.setName(cfg.name);
   adv.start();
+  btLinkStart4();
 }
 
 #else
