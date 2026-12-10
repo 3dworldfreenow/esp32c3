@@ -4,6 +4,7 @@ import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothGatt;
@@ -19,42 +20,60 @@ import android.bluetooth.le.ScanCallback;
 import android.bluetooth.le.ScanFilter;
 import android.bluetooth.le.ScanResult;
 import android.bluetooth.le.ScanSettings;
+import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.MediaPlayer;
+import android.media.MediaRecorder;
 import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelUuid;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.text.InputType;
+import android.util.Base64;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.widget.VideoView;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.Inet4Address;
@@ -68,13 +87,14 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * C3 Control v3 - private peer-to-peer chat and control for ESP32-C3 boards.
- * Tabs: Chat, Boards, Packets, Settings. No extra libraries.
+ * C3 Control v4 - private peer-to-peer chat, photos, voice and video clips over ESP32-C3 boards.
+ * Pages: Chat, Boards, Packets, Settings. No extra libraries.
  */
 @SuppressLint("MissingPermission")
 public class MainActivity extends Activity {
@@ -85,13 +105,18 @@ public class MainActivity extends Activity {
     static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
     static final int APP_PORT = 8989;
     static final String DEFAULT_NETKEY = "c3-net-change-me";
+    static final int CHUNK = 120;              // raw bytes per file part
+    static final int MAX_FILE = 250_000;       // biggest file we send
+    static final int REQ_PHOTO = 10, REQ_GALLERY = 11, REQ_VIDEO = 12;
 
     // colours
-    static final int BG = Color.rgb(21, 27, 34), CARD = Color.rgb(28, 36, 46), TXT = Color.rgb(230, 237, 243);
-    static final int DIM = Color.rgb(139, 152, 165), BLUE = Color.rgb(31, 111, 235), ACC = Color.rgb(88, 166, 255);
-    static final int GREEN = Color.rgb(126, 231, 135), ORANGE = Color.rgb(240, 179, 91), RED = Color.rgb(255, 123, 114);
+    static final int BG = Color.rgb(15, 20, 26), SURF = Color.rgb(24, 31, 40), CARD = Color.rgb(30, 39, 50);
+    static final int CARD2 = Color.rgb(40, 52, 66), TXT = Color.rgb(232, 238, 244), DIM = Color.rgb(140, 154, 168);
+    static final int BLUE = Color.rgb(37, 117, 252), ACC = Color.rgb(96, 170, 255), GREEN = Color.rgb(80, 220, 120);
+    static final int ORANGE = Color.rgb(245, 176, 80), RED = Color.rgb(255, 99, 99);
 
     final Handler ui = new Handler(Looper.getMainLooper());
+    final Random rnd = new Random();
     SharedPreferences prefs;
 
     // Bluetooth
@@ -119,7 +144,7 @@ public class MainActivity extends Activity {
     // network state
     String myBoard = "", myNick = "";
     JSONObject lastStatus;
-    final Map<String, String> remoteInfo = new HashMap<>();   // board id -> last remote reply
+    final Map<String, String> remoteInfo = new HashMap<>();
     String chatTo = "0";
     final ArrayDeque<TextView> waitingSent = new ArrayDeque<>();
     final Map<Integer, TextView> bubbleByMid = new HashMap<>();
@@ -127,16 +152,34 @@ public class MainActivity extends Activity {
     String pktFilter = "all";
     boolean monOn = false;
 
+    // files
+    static class RxFile {
+        String from, fn, type = "?", user = "?", via = "", path = "";
+        int n, got, rssi;
+        String[] parts;
+        long last;
+        boolean done, failed;
+        TextView status;
+        LinearLayout box;
+    }
+    final Map<String, RxFile> rxFiles = new HashMap<>();
+    final Map<String, TextView> txFiles = new HashMap<>();
+    MediaRecorder recorder;
+    File recFile;
+    long recStart;
+    MediaPlayer player;
+
     // UI
     LinearLayout root, chatList, boardsList, pktList, setPage;
     ScrollView chatScroll;
-    View[] pages = new View[4];
-    Button[] navBtns = new Button[4];
-    TextView tState, tNet, tPhone, tLink, tLog;
-    Button bConnect, bTo, bMon;
+    final View[] pages = new View[4];
+    final TextView[] navItems = new TextView[4];
+    TextView tTitle, tState, tNet, tPhone, tLink, tLog;
+    Button bConnect, bTo, bMon, bMic;
     EditText eKey, eMsg, eName, eNet;
     CheckBox cAuto, cLr;
     final List<String> logLines = new ArrayList<>();
+    static final String[] PAGE_TITLES = {"Chat", "Boards", "Packets", "Settings"};
 
     // ================================================================
     //  Lifecycle
@@ -162,6 +205,7 @@ public class MainActivity extends Activity {
         ui.postDelayed(poll, 1500);
         ui.postDelayed(wifiProbe, 1000);
         ui.postDelayed(nearestCheck, 3000);
+        ui.postDelayed(fileWatch, 3000);
     }
 
     @Override
@@ -169,6 +213,8 @@ public class MainActivity extends Activity {
         super.onDestroy();
         ui.removeCallbacksAndMessages(null);
         try { unregisterReceiver(pairRx); } catch (Exception ignored) { }
+        stopVoice(false);
+        if (player != null) { player.release(); player = null; }
         stopScan();
         closeTcp();
         io.shutdownNow();
@@ -193,21 +239,41 @@ public class MainActivity extends Activity {
     }
 
     @Override
-    public void onRequestPermissionsResult(int code, String[] p, int[] r) { showPhoneInfo(); }
+    public void onRequestPermissionsResult(int code, String[] p, int[] r) {
+        showPhoneInfo();
+        if (code == 2 && r.length > 0 && r[0] == PackageManager.PERMISSION_GRANTED) toggleVoice();
+    }
 
     // ================================================================
     //  UI building
     // ================================================================
+    @SuppressWarnings("deprecation")
     void buildUi() {
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BG);
         setContentView(root);
+        // keep content out of the status bar, navigation bar and keyboard (Android 15 edge-to-edge)
+        root.setOnApplyWindowInsetsListener((v, ins) -> {
+            int top, bottom, left, right;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets i = ins.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.ime());
+                top = i.top; bottom = i.bottom; left = i.left; right = i.right;
+            } else {
+                top = ins.getSystemWindowInsetTop(); bottom = ins.getSystemWindowInsetBottom();
+                left = ins.getSystemWindowInsetLeft(); right = ins.getSystemWindowInsetRight();
+            }
+            v.setPadding(left, top, right, bottom);
+            return ins;
+        });
 
+        // header
         LinearLayout head = vbox();
-        head.setPadding(dp(14), dp(10), dp(14), dp(8));
-        head.addView(text("C3 Control", 21, true, TXT));
-        tState = text("Not connected", 13, false, ORANGE);
+        head.setPadding(dp(18), dp(12), dp(18), dp(10));
+        head.setBackgroundColor(SURF);
+        tTitle = text("Chat", 24, true, TXT);
+        head.addView(tTitle);
+        tState = text("● Not connected", 13, false, ORANGE);
         head.addView(tState);
         root.addView(head);
 
@@ -220,62 +286,105 @@ public class MainActivity extends Activity {
         buildSettings();
         for (View v : pages) content.addView(v, new FrameLayout.LayoutParams(-1, -1));
 
+        // bottom navigation
         LinearLayout nav = new LinearLayout(this);
-        nav.setBackgroundColor(Color.rgb(17, 22, 28));
-        String[] names = {"💬 Chat", "📡 Boards", "🧾 Packets", "⚙ Settings"};
+        nav.setBackgroundColor(SURF);
+        nav.setPadding(dp(6), dp(6), dp(6), dp(6));
+        String[][] items = {{"💬", "Chat"}, {"📡", "Boards"}, {"🧾", "Packets"}, {"⚙", "Settings"}};
         for (int i = 0; i < 4; i++) {
             final int k = i;
-            Button b = flatBtn(names[i], v -> showPage(k));
-            navBtns[i] = b;
-            nav.addView(b, new LinearLayout.LayoutParams(0, -2, 1f));
+            TextView t = new TextView(this);
+            t.setText(items[i][0] + "\n" + items[i][1]);
+            t.setGravity(Gravity.CENTER);
+            t.setTextSize(12);
+            t.setPadding(0, dp(6), 0, dp(6));
+            t.setOnClickListener(v -> showPage(k));
+            navItems[i] = t;
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1f);
+            lp.setMargins(dp(3), 0, dp(3), 0);
+            nav.addView(t, lp);
         }
         root.addView(nav);
-        showPage(prefs.getString("netkey", "").isEmpty() ? 3 : 0);
+        showPage(prefs.getBoolean("setupDone", false) ? 0 : 3);
         renderBoards();
     }
 
     void showPage(int k) {
         for (int i = 0; i < 4; i++) {
             pages[i].setVisibility(i == k ? View.VISIBLE : View.GONE);
-            navBtns[i].setTextColor(i == k ? ACC : DIM);
+            navItems[i].setTextColor(i == k ? ACC : DIM);
+            navItems[i].setBackground(i == k ? round(Color.rgb(30, 48, 74), 16) : null);
         }
+        tTitle.setText(PAGE_TITLES[k]);
     }
 
     View buildChat() {
         LinearLayout page = vbox();
-        page.setPadding(dp(10), 0, dp(10), 0);
-        tNet = text("Network: -", 12, false, DIM);
-        tNet.setGravity(Gravity.CENTER);
-        page.addView(tNet);
-        bTo = btn("To: everyone ▾", v -> pickTarget());
-        page.addView(bTo);
+        LinearLayout top = new LinearLayout(this);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        top.setPadding(dp(12), dp(8), dp(12), dp(4));
+        bTo = pill("To: everyone ▾", CARD2, TXT, v -> pickTarget());
+        top.addView(bTo);
+        tNet = text("", 12, false, DIM);
+        tNet.setPadding(dp(10), 0, 0, 0);
+        top.addView(tNet, new LinearLayout.LayoutParams(0, -2, 1f));
+        page.addView(top);
         updateToButton();
+
         chatList = vbox();
+        chatList.setPadding(dp(10), dp(4), dp(10), dp(10));
         chatScroll = scrollOf(chatList);
         page.addView(chatScroll, new LinearLayout.LayoutParams(-1, 0, 1f));
+        systemNote("Messages, photos, voice and video go phone → your board → other boards. " +
+                "Every message shows the route it took.");
+
+        // input bar
         LinearLayout in = new LinearLayout(this);
+        in.setGravity(Gravity.CENTER_VERTICAL);
+        in.setBackgroundColor(SURF);
+        in.setPadding(dp(8), dp(6), dp(8), dp(6));
+        Button plus = roundIcon("＋", CARD2, v -> attachMenu());
+        in.addView(plus, new LinearLayout.LayoutParams(dp(44), dp(44)));
         eMsg = edit("", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-        eMsg.setHint("Message…");
-        in.addView(eMsg, new LinearLayout.LayoutParams(0, -2, 3f));
-        in.addView(btn("Send", v -> sendChat()), new LinearLayout.LayoutParams(0, -2, 1.2f));
+        eMsg.setHint("Message");
+        eMsg.setBackground(round(CARD, 22));
+        eMsg.setPadding(dp(14), dp(10), dp(14), dp(10));
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, -2, 1f);
+        elp.setMargins(dp(6), 0, dp(6), 0);
+        in.addView(eMsg, elp);
+        bMic = roundIcon("🎤", CARD2, v -> toggleVoice());
+        in.addView(bMic, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        slp.setMargins(dp(6), 0, 0, 0);
+        in.addView(roundIcon("➤", BLUE, v -> sendChat()), slp);
         page.addView(in);
         return page;
     }
 
     View buildPackets() {
         LinearLayout page = vbox();
-        page.setPadding(dp(10), 0, dp(10), 0);
+        page.setPadding(dp(10), dp(8), dp(10), 0);
         LinearLayout r = new LinearLayout(this);
-        bMon = btn("▶ Start monitor", v -> toggleMon());
+        bMon = pill("▶  Start monitor", BLUE, Color.WHITE, v -> toggleMon());
         r.addView(bMon, new LinearLayout.LayoutParams(0, -2, 2f));
-        r.addView(btn("Clear", v -> { packets.clear(); renderPackets(); }), new LinearLayout.LayoutParams(0, -2, 1f));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, -2, 1f);
+        clp.setMargins(dp(8), 0, 0, 0);
+        r.addView(pill("Clear", CARD2, TXT, v -> { packets.clear(); renderPackets(); }), clp);
         page.addView(r);
         LinearLayout fl = new LinearLayout(this);
-        String[][] filters = {{"all", "All"}, {"M", "Chat"}, {"C", "Cmd"}, {"H", "Hello"}, {"rej", "Rejected"}};
+        fl.setPadding(0, dp(8), 0, dp(4));
+        String[][] filters = {{"all", "All"}, {"M", "Chat"}, {"F", "Files"}, {"C", "Cmd"}, {"H", "Hello"}, {"rej", "Rejected"}};
         for (String[] f : filters) {
-            fl.addView(flatBtn(f[1], v -> { pktFilter = f[0]; renderPackets(); }), new LinearLayout.LayoutParams(0, -2, 1f));
+            Button b = pill(f[1], CARD, DIM, v -> { pktFilter = f[0]; renderPackets(); });
+            b.setTextSize(12);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+            lp.setMargins(0, 0, dp(6), 0);
+            fl.addView(b, lp);
         }
-        page.addView(fl);
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        hs.addView(fl);
+        page.addView(hs);
         pktList = vbox();
         page.addView(scrollOf(pktList), new LinearLayout.LayoutParams(-1, 0, 1f));
         return page;
@@ -283,81 +392,84 @@ public class MainActivity extends Activity {
 
     void buildSettings() {
         LinearLayout s = setPage;
-        s.setPadding(dp(12), 0, dp(12), dp(20));
+        s.setPadding(dp(12), dp(6), dp(12), dp(24));
 
-        section(s, "You");
+        LinearLayout g = group(s, "👤  You");
         eName = edit(prefs.getString("name", "Me"), InputType.TYPE_CLASS_TEXT);
-        s.addView(row(label("Your name"), eName, btn("Save", v -> {
-            prefs.edit().putString("name", eName.getText().toString().trim()).apply();
+        g.addView(row(label("Your name"), eName, pill("Save", BLUE, Color.WHITE, v -> {
+            prefs.edit().putString("name", eName.getText().toString().trim()).putBoolean("setupDone", true).apply();
+            toast("Saved");
             if (connected()) send("NAME " + myName());
         })));
 
-        section(s, "Connect");
+        g = group(s, "🔗  Connect");
         eKey = edit(prefs.getString("key", "8989"), InputType.TYPE_CLASS_NUMBER);
-        bConnect = btn("Connect", v -> onConnectClick());
-        s.addView(row(label("Bluetooth passkey"), eKey, bConnect));
+        bConnect = pill("Connect", BLUE, Color.WHITE, v -> onConnectClick());
+        g.addView(row(label("Bluetooth passkey"), eKey, bConnect));
         cAuto = check("Auto-switch to nearest board", "auto", true);
-        s.addView(cAuto);
+        g.addView(cAuto);
         cLr = check("Use Bluetooth Long Range (S8) when possible", "lr", true);
-        s.addView(cLr);
-        s.addView(text("Wi-Fi: join a board's hotspot (C3-xxxx) in phone Wi-Fi settings - the app connects by itself.", 12, false, DIM));
+        g.addView(cLr);
+        g.addView(text("Wi-Fi: join a board's hotspot (C3-xxxx) in phone Wi-Fi settings - the app connects by itself. " +
+                "Wi-Fi is much faster for photos and video.", 12, false, DIM));
 
-        section(s, "Network key (private network)");
+        g = group(s, "🔒  Network key (private network)");
         eNet = edit(prefs.getString("netkey", DEFAULT_NETKEY), InputType.TYPE_CLASS_TEXT);
-        s.addView(row(eNet, btn("Use in app", v -> {
+        g.addView(row(eNet, pill("Use in app", CARD2, TXT, v -> {
             prefs.edit().putString("netkey", eNet.getText().toString().trim()).apply();
-            toast("Saved. Wi-Fi link will log in with this key.");
+            toast("Saved. Wi-Fi link logs in with this key.");
             closeTcp();
         })));
-        s.addView(row(btn("Set on this board", v -> setNetkey(false)), btn("Set on ALL boards", v -> setNetkey(true))));
-        s.addView(text("All boards and Wi-Fi apps must use the same key. Boards with another key are rejected.", 12, false, DIM));
+        g.addView(row(pill("Set on this board", CARD2, TXT, v -> setNetkey(false)),
+                pill("Set on ALL boards", CARD2, TXT, v -> setNetkey(true))));
+        g.addView(text("All boards and Wi-Fi apps must use the same key. Boards with another key are rejected.", 12, false, DIM));
 
-        section(s, "Phone link");
+        g = group(s, "📶  Phone link");
         tPhone = text("", 13, false, TXT);
-        s.addView(tPhone);
+        g.addView(tPhone);
         tLink = text("Link: -", 13, false, TXT);
-        s.addView(tLink);
-        s.addView(row(
-                btn("1M", v -> setPhy(BluetoothDevice.PHY_LE_1M_MASK, BluetoothDevice.PHY_OPTION_NO_PREFERRED, 1)),
-                btn("2M", v -> setPhy(BluetoothDevice.PHY_LE_2M_MASK, BluetoothDevice.PHY_OPTION_NO_PREFERRED, 2)),
-                btn("LR S2", v -> setPhy(BluetoothDevice.PHY_LE_CODED_MASK, BluetoothDevice.PHY_OPTION_S2, 3)),
-                btn("LR S8", v -> setPhy(BluetoothDevice.PHY_LE_CODED_MASK, BluetoothDevice.PHY_OPTION_S8, 3))));
-        s.addView(row(
-                btn("Fast", v -> priority(BluetoothGatt.CONNECTION_PRIORITY_HIGH, "fast")),
-                btn("Normal", v -> priority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED, "normal")),
-                btn("Battery", v -> priority(BluetoothGatt.CONNECTION_PRIORITY_LOW_POWER, "low power"))));
-        s.addView(row(btn("Bluetooth settings", v -> startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS))),
-                btn("Wi-Fi settings", v -> startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS)))));
+        g.addView(tLink);
+        g.addView(row(
+                pill("1M", CARD2, TXT, v -> setPhy(BluetoothDevice.PHY_LE_1M_MASK, BluetoothDevice.PHY_OPTION_NO_PREFERRED, 1)),
+                pill("2M", CARD2, TXT, v -> setPhy(BluetoothDevice.PHY_LE_2M_MASK, BluetoothDevice.PHY_OPTION_NO_PREFERRED, 2)),
+                pill("LR S2", CARD2, TXT, v -> setPhy(BluetoothDevice.PHY_LE_CODED_MASK, BluetoothDevice.PHY_OPTION_S2, 3)),
+                pill("LR S8", CARD2, TXT, v -> setPhy(BluetoothDevice.PHY_LE_CODED_MASK, BluetoothDevice.PHY_OPTION_S8, 3))));
+        g.addView(row(
+                pill("Fast", CARD2, TXT, v -> priority(BluetoothGatt.CONNECTION_PRIORITY_HIGH, "fast")),
+                pill("Normal", CARD2, TXT, v -> priority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED, "normal")),
+                pill("Battery", CARD2, TXT, v -> priority(BluetoothGatt.CONNECTION_PRIORITY_LOW_POWER, "low power"))));
+        g.addView(row(pill("Bluetooth settings", CARD2, TXT, v -> startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS))),
+                pill("Wi-Fi settings", CARD2, TXT, v -> startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS)))));
 
-        section(s, "This board - Wi-Fi");
-        s.addView(row(btn("Wi-Fi ON", v -> send("SET wifi 1")), btn("Wi-Fi OFF", v -> confirm(
-                "Wi-Fi off also stops the link to other boards. Continue?", () -> send("SET wifi 0"))),
-                btn("Scan", v -> send("SCAN"))));
-        s.addView(row(
+        g = group(s, "📡  This board - Wi-Fi");
+        g.addView(row(pill("Wi-Fi ON", CARD2, TXT, v -> send("SET wifi 1")),
+                pill("Wi-Fi OFF", CARD2, TXT, v -> confirm("Wi-Fi off also stops the link to other boards. Continue?", () -> send("SET wifi 0"))),
+                pill("Scan", CARD2, TXT, v -> send("SCAN"))));
+        g.addView(row(
                 choice("TX power", new String[]{"2", "5", "8.5", "11", "13", "15", "17", "19.5", "20"}, null, "wtx", " dBm"),
                 choice("Mode", new String[]{"802.11b (range)", "802.11b/g", "802.11b/g/n"}, new String[]{"0", "1", "2"}, "wmode", ""),
                 choice("Channel", new String[]{"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"}, null, "ch", "")));
-        s.addView(setRow("hotspot name", "ssid", InputType.TYPE_CLASS_TEXT));
-        s.addView(setRow("hotspot password (8+), - = open", "pass", InputType.TYPE_CLASS_TEXT));
+        g.addView(setRow("hotspot name", "ssid", InputType.TYPE_CLASS_TEXT));
+        g.addView(setRow("hotspot password (8+), - = open", "pass", InputType.TYPE_CLASS_TEXT));
 
-        section(s, "This board - Bluetooth & identity");
-        s.addView(row(
+        g = group(s, "🔵  This board - Bluetooth & identity");
+        g.addView(row(
                 choice("BLE TX", new String[]{"-12", "-9", "-6", "-3", "0", "3", "6", "9"}, null, "btx", " dBm"),
                 choice("BLE Long Range", new String[]{"On", "Off"}, new String[]{"1", "0"}, "blelr", "")));
-        s.addView(setRow("nickname (e.g. Gate)", "nick", InputType.TYPE_CLASS_TEXT));
-        s.addView(setRow("Bluetooth name (restart)", "name", InputType.TYPE_CLASS_TEXT));
-        s.addView(setRow("board ID hex (restart)", "id", InputType.TYPE_CLASS_TEXT));
-        s.addView(setRow("new passkey 0-999999", "key", InputType.TYPE_CLASS_NUMBER));
-        s.addView(row(choice("Web page", new String[]{"Off", "On"}, new String[]{"0", "1"}, "web", ""),
-                btn("Unpair all", v -> confirm("Remove all paired phones from this board?", () -> send("UNPAIR"))),
-                btn("Restart", v -> send("RESTART"))));
+        g.addView(setRow("nickname (e.g. Gate)", "nick", InputType.TYPE_CLASS_TEXT));
+        g.addView(setRow("Bluetooth name (restart)", "name", InputType.TYPE_CLASS_TEXT));
+        g.addView(setRow("board ID hex (restart)", "id", InputType.TYPE_CLASS_TEXT));
+        g.addView(setRow("new passkey 0-999999", "key", InputType.TYPE_CLASS_NUMBER));
+        g.addView(row(choice("Web page", new String[]{"Off", "On"}, new String[]{"0", "1"}, "web", ""),
+                pill("Unpair all", CARD2, TXT, v -> confirm("Remove all paired phones from this board?", () -> send("UNPAIR"))),
+                pill("Restart", CARD2, RED, v -> send("RESTART"))));
 
-        section(s, "Log (how data travels)");
+        g = group(s, "🧾  Log (how data travels)");
         EditText eCmd = edit("GET", InputType.TYPE_CLASS_TEXT);
-        s.addView(row(eCmd, btn("Send", v -> send(eCmd.getText().toString()))));
+        g.addView(row(eCmd, pill("Send", CARD2, TXT, v -> send(eCmd.getText().toString()))));
         tLog = text("", 11, false, DIM);
         tLog.setTypeface(Typeface.MONOSPACE);
-        s.addView(tLog);
+        g.addView(tLog);
     }
 
     // ---- small UI helpers ----
@@ -371,6 +483,7 @@ public class MainActivity extends Activity {
 
     ScrollView scrollOf(View v) {
         ScrollView sv = new ScrollView(this);
+        sv.setFillViewport(false);
         sv.addView(v);
         return sv;
     }
@@ -387,25 +500,37 @@ public class MainActivity extends Activity {
 
     TextView label(String s) { return text(s, 13, false, DIM); }
 
-    void section(LinearLayout parent, String s) {
-        TextView t = text(s, 16, true, ACC);
-        t.setPadding(0, dp(16), 0, dp(4));
+    LinearLayout group(LinearLayout parent, String title) {
+        TextView t = text(title, 15, true, ACC);
+        t.setPadding(dp(4), dp(16), 0, dp(6));
         parent.addView(t);
+        LinearLayout c = vbox();
+        c.setBackground(round(CARD, 18));
+        c.setPadding(dp(12), dp(10), dp(12), dp(10));
+        parent.addView(c);
+        return c;
     }
 
-    Button btn(String s, View.OnClickListener l) {
+    Button pill(String s, int bg, int fg, View.OnClickListener l) {
         Button b = new Button(this);
         b.setText(s);
         b.setAllCaps(false);
+        b.setTextColor(fg);
+        b.setTextSize(13);
+        b.setBackground(round(bg, 20));
+        b.setStateListAnimator(null);
+        b.setMinHeight(dp(40));
+        b.setMinimumHeight(dp(40));
+        b.setPadding(dp(14), dp(6), dp(14), dp(6));
         b.setOnClickListener(l);
         return b;
     }
 
-    Button flatBtn(String s, View.OnClickListener l) {
-        Button b = btn(s, l);
-        b.setBackgroundColor(Color.TRANSPARENT);
-        b.setTextColor(DIM);
-        b.setTextSize(12);
+    Button roundIcon(String s, int bg, View.OnClickListener l) {
+        Button b = pill(s, bg, TXT, l);
+        b.setTextSize(18);
+        b.setPadding(0, 0, 0, 0);
+        b.setBackground(round(bg, 22));
         return b;
     }
 
@@ -416,6 +541,7 @@ public class MainActivity extends Activity {
         e.setSingleLine(true);
         e.setTextColor(TXT);
         e.setHintTextColor(DIM);
+        e.setTextSize(15);
         return e;
     }
 
@@ -432,9 +558,12 @@ public class MainActivity extends Activity {
         LinearLayout r = new LinearLayout(this);
         r.setOrientation(LinearLayout.HORIZONTAL);
         r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding(0, dp(4), 0, dp(4));
         for (View v : views) {
             float w = (v instanceof EditText) ? 2f : 1f;
-            r.addView(v, new LinearLayout.LayoutParams(0, -2, w));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, w);
+            lp.setMargins(dp(3), 0, dp(3), 0);
+            r.addView(v, lp);
         }
         return r;
     }
@@ -442,7 +571,7 @@ public class MainActivity extends Activity {
     LinearLayout setRow(String hint, String key, int type) {
         EditText e = edit("", type);
         e.setHint(hint);
-        return row(e, btn("Set", v -> {
+        return row(e, pill("Set", CARD2, TXT, v -> {
             String val = e.getText().toString().trim();
             if (val.isEmpty()) { toast("Type a value first"); return; }
             send("SET " + key + " " + val);
@@ -450,7 +579,7 @@ public class MainActivity extends Activity {
     }
 
     Button choice(String name, String[] shown, String[] values, String key, String unit) {
-        return btn(name, v -> {
+        return pill(name + " ▾", CARD2, TXT, v -> {
             String[] items = new String[shown.length];
             for (int i = 0; i < shown.length; i++) items[i] = shown[i] + unit;
             new AlertDialog.Builder(this).setTitle(name).setItems(items, (d, i) ->
@@ -480,10 +609,15 @@ public class MainActivity extends Activity {
         });
     }
 
-    void state(String s) { ui.post(() -> tState.setText(s)); }
+    void state(String s) {
+        ui.post(() -> {
+            tState.setText("● " + s);
+            tState.setTextColor(connected() ? GREEN : ORANGE);
+        });
+    }
 
     String myName() {
-        String n = prefs.getString("name", "Me").trim().replace('|', '/');
+        String n = prefs.getString("name", "Me").trim().replace('|', '/').replace(';', ',');
         return n.isEmpty() ? "Me" : n;
     }
 
@@ -499,7 +633,7 @@ public class MainActivity extends Activity {
     void updateState() {
         if (connected()) {
             String r = ready ? " · " + rssi + " dBm" : "";
-            state("Phone → board " + boardLabel(myBoard, myNick) + " by " + phoneLink() + r);
+            state("Board " + boardLabel(myBoard, myNick) + " · " + phoneLink() + r);
         }
     }
 
@@ -548,8 +682,68 @@ public class MainActivity extends Activity {
     }
 
     // ================================================================
-    //  Chat
+    //  Chat bubbles
     // ================================================================
+    LinearLayout bubbleBox(boolean out) {
+        LinearLayout box = vbox();
+        box.setBackground(round(out ? BLUE : CARD2, 18));
+        box.setPadding(dp(12), dp(8), dp(12), dp(8));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+        lp.gravity = out ? Gravity.END : Gravity.START;
+        lp.setMargins(out ? dp(56) : 0, dp(4), out ? 0 : dp(56), dp(4));
+        box.setLayoutParams(lp);
+        return box;
+    }
+
+    void addToChat(View v) {
+        ui.post(() -> {
+            chatList.addView(v);
+            while (chatList.getChildCount() > 200) chatList.removeViewAt(0);
+            chatScroll.post(() -> chatScroll.fullScroll(View.FOCUS_DOWN));
+        });
+    }
+
+    TextView routeText(String s, boolean out) {
+        TextView t = text(s, 11, false, out ? Color.rgb(205, 225, 255) : DIM);
+        t.setPadding(0, dp(2), 0, 0);
+        return t;
+    }
+
+    /** Text bubble; returns the TextView that holds the route lines. */
+    TextView textBubble(String who, String msg, String route, boolean out) {
+        LinearLayout box = bubbleBox(out);
+        if (who != null) box.addView(text(who, 12, true, out ? Color.rgb(220, 235, 255) : ACC));
+        TextView m = text(msg, 15, false, TXT);
+        m.setPadding(0, 0, 0, 0);
+        box.addView(m);
+        TextView r = routeText(route == null ? "" : route, out);
+        box.addView(r);
+        addToChat(box);
+        return r;
+    }
+
+    void systemNote(String s) {
+        TextView t = text(s, 12, false, DIM);
+        t.setGravity(Gravity.CENTER);
+        t.setBackground(round(SURF, 12));
+        t.setPadding(dp(12), dp(6), dp(12), dp(6));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+        lp.gravity = Gravity.CENTER_HORIZONTAL;
+        lp.setMargins(dp(24), dp(6), dp(24), dp(6));
+        t.setLayoutParams(lp);
+        addToChat(t);
+    }
+
+    /** kept for older call sites */
+    void bubble(String main, String route, boolean out, boolean system) {
+        if (system) systemNote(main);
+        else textBubble(null, main, route, out);
+    }
+
+    void appendRoute(TextView t, String line) {
+        ui.post(() -> t.setText(t.getText().length() == 0 ? line : t.getText() + "\n" + line));
+    }
+
     void pickTarget() {
         List<String> labels = new ArrayList<>(), ids = new ArrayList<>();
         labels.add("Everyone (all boards)"); ids.add("0");
@@ -570,52 +764,336 @@ public class MainActivity extends Activity {
 
     void updateToButton() { bTo.setText("To: " + (chatTo.equals("0") ? "everyone" : "board " + chatTo) + " ▾"); }
 
-    TextView bubble(String main, String route, boolean out, boolean system) {
-        TextView t = new TextView(this);
-        t.setTextSize(system ? 12 : 15);
-        t.setTextColor(system ? DIM : TXT);
-        t.setPadding(dp(11), dp(7), dp(11), dp(7));
-        t.setText(route == null || route.isEmpty() ? main : main + "\n" + route);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-        lp.setMargins(out ? dp(50) : 0, dp(4), out ? 0 : dp(50), dp(4));
-        if (system) {
-            lp.gravity = Gravity.CENTER_HORIZONTAL;
-            lp.setMargins(dp(20), dp(4), dp(20), dp(4));
-        } else {
-            lp.gravity = out ? Gravity.END : Gravity.START;
-            t.setBackground(round(out ? BLUE : Color.rgb(38, 49, 61), 14));
-        }
-        t.setLayoutParams(lp);
-        ui.post(() -> {
-            chatList.addView(t);
-            while (chatList.getChildCount() > 150) chatList.removeViewAt(0);
-            chatScroll.post(() -> chatScroll.fullScroll(View.FOCUS_DOWN));
-        });
-        return t;
-    }
-
-    void appendRoute(TextView t, String line) {
-        ui.post(() -> t.setText(t.getText() + "\n" + line));
-    }
-
     void sendChat() {
         String m = eMsg.getText().toString().trim().replace('\n', ' ');
         if (m.isEmpty()) return;
-        if (!connected()) { toast("Not connected"); return; }
-        TextView b = bubble(m, "sending… phone → " + phoneLink(), true, false);
-        synchronized (waitingSent) { waitingSent.add(b); }
+        if (!connected()) { toast("Not connected - Settings → Connect, or join a board's Wi-Fi"); return; }
+        TextView r = textBubble(null, m, "sending… phone → " + phoneLink(), true);
+        synchronized (waitingSent) { waitingSent.add(r); }
         send("MSG " + chatTo + " " + m);
         eMsg.setText("");
     }
 
     // ================================================================
-    //  Boards tab
+    //  Photos, voice, video
+    // ================================================================
+    void attachMenu() {
+        String[] items = {"📷  Take photo", "🖼  Photo from gallery", "🎤  Voice message", "🎬  Video clip (5 s, experimental)"};
+        new AlertDialog.Builder(this).setTitle("Send").setItems(items, (d, i) -> {
+            try {
+                switch (i) {
+                    case 0: startActivityForResult(new Intent(MediaStore.ACTION_IMAGE_CAPTURE), REQ_PHOTO); break;
+                    case 1: {
+                        Intent g = new Intent(Intent.ACTION_GET_CONTENT);
+                        g.setType("image/*");
+                        startActivityForResult(Intent.createChooser(g, "Pick a photo"), REQ_GALLERY);
+                        break;
+                    }
+                    case 2: toggleVoice(); break;
+                    case 3: {
+                        Intent v = new Intent(MediaStore.ACTION_VIDEO_CAPTURE);
+                        v.putExtra(MediaStore.EXTRA_VIDEO_QUALITY, 0);
+                        v.putExtra(MediaStore.EXTRA_DURATION_LIMIT, 5);
+                        v.putExtra(MediaStore.EXTRA_SIZE_LIMIT, (long) MAX_FILE);
+                        startActivityForResult(v, REQ_VIDEO);
+                        break;
+                    }
+                }
+            } catch (ActivityNotFoundException e) {
+                toast("No camera app found");
+            }
+        }).show();
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (res != RESULT_OK || data == null) return;
+        try {
+            if (req == REQ_PHOTO) {
+                Object o = data.getExtras() != null ? data.getExtras().get("data") : null;
+                if (o instanceof Bitmap) sendFile("img", jpeg(scale((Bitmap) o, 360), 70));
+                else if (data.getData() != null) sendFile("img", jpeg(loadScaled(data.getData(), 360), 60));
+            } else if (req == REQ_GALLERY && data.getData() != null) {
+                sendFile("img", jpeg(loadScaled(data.getData(), 360), 60));
+            } else if (req == REQ_VIDEO && data.getData() != null) {
+                byte[] v = readAll(getContentResolver().openInputStream(data.getData()));
+                if (v.length > MAX_FILE) {
+                    toast("Video is " + v.length / 1024 + " KB - too big (max " + MAX_FILE / 1024 + " KB). Record shorter.");
+                    return;
+                }
+                sendFile("vid", v);
+            }
+        } catch (Exception e) {
+            toast("Could not read the file: " + e.getMessage());
+        }
+    }
+
+    Bitmap loadScaled(Uri uri, int maxSide) throws Exception {
+        BitmapFactory.Options o = new BitmapFactory.Options();
+        o.inJustDecodeBounds = true;
+        try (InputStream in = getContentResolver().openInputStream(uri)) { BitmapFactory.decodeStream(in, null, o); }
+        int sample = 1;
+        while (Math.max(o.outWidth, o.outHeight) / (sample * 2) >= maxSide) sample *= 2;
+        BitmapFactory.Options o2 = new BitmapFactory.Options();
+        o2.inSampleSize = sample;
+        Bitmap b;
+        try (InputStream in = getContentResolver().openInputStream(uri)) { b = BitmapFactory.decodeStream(in, null, o2); }
+        if (b == null) throw new Exception("not an image");
+        return scale(b, maxSide);
+    }
+
+    static Bitmap scale(Bitmap b, int maxSide) {
+        int w = b.getWidth(), h = b.getHeight(), m = Math.max(w, h);
+        if (m <= maxSide) return b;
+        float f = maxSide / (float) m;
+        return Bitmap.createScaledBitmap(b, Math.round(w * f), Math.round(h * f), true);
+    }
+
+    static byte[] jpeg(Bitmap b, int quality) {
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        b.compress(Bitmap.CompressFormat.JPEG, quality, o);
+        return o.toByteArray();
+    }
+
+    static byte[] readAll(InputStream in) throws Exception {
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) > 0) {
+            o.write(buf, 0, n);
+            if (o.size() > MAX_FILE * 4) break;
+        }
+        in.close();
+        return o.toByteArray();
+    }
+
+    void toggleVoice() {
+        if (recorder != null) { stopVoice(true); return; }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 2);
+            return;
+        }
+        try {
+            recFile = new File(getCacheDir(), "voice.amr");
+            recorder = Build.VERSION.SDK_INT >= 31 ? new MediaRecorder(this) : new MediaRecorder();
+            recorder.setAudioSource(MediaRecorder.AudioSource.MIC);
+            recorder.setOutputFormat(MediaRecorder.OutputFormat.AMR_NB);
+            recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AMR_NB);
+            recorder.setOutputFile(recFile.getAbsolutePath());
+            recorder.setMaxDuration(15000);
+            recorder.setOnInfoListener((mr, what, extra) -> {
+                if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED) ui.post(() -> stopVoice(true));
+            });
+            recorder.prepare();
+            recorder.start();
+            recStart = System.currentTimeMillis();
+            bMic.setBackground(round(RED, 22));
+            ui.post(recTick);
+            toast("Recording… tap 🎤 again to send (max 15 s)");
+        } catch (Exception e) {
+            recorder = null;
+            toast("Microphone error: " + e.getMessage());
+        }
+    }
+
+    final Runnable recTick = new Runnable() {
+        @Override
+        public void run() {
+            if (recorder == null) return;
+            long s = (System.currentTimeMillis() - recStart) / 1000;
+            bMic.setText("■" + s);
+            ui.postDelayed(this, 500);
+        }
+    };
+
+    void stopVoice(boolean sendIt) {
+        if (recorder == null) return;
+        boolean ok = true;
+        try { recorder.stop(); } catch (Exception e) { ok = false; }
+        recorder.release();
+        recorder = null;
+        bMic.setText("🎤");
+        bMic.setBackground(round(CARD2, 22));
+        if (!sendIt || !ok || System.currentTimeMillis() - recStart < 700) { if (sendIt) toast("Too short"); return; }
+        try { sendFile("aud", readAll(new FileInputStream(recFile))); } catch (Exception e) { toast("Voice error"); }
+    }
+
+    static String kindName(String type) {
+        return type.equals("img") ? "Photo" : type.equals("aud") ? "Voice message" : type.equals("vid") ? "Video clip" : "File";
+    }
+
+    static String ext(String type) { return type.equals("img") ? ".jpg" : type.equals("aud") ? ".amr" : ".mp4"; }
+
+    /** Split a file into parts and send them: FILE <to> <fid> <i> <n> <data>, part 0 = "type;name;bytes". */
+    void sendFile(String type, byte[] data) {
+        if (!connected()) { toast("Not connected"); return; }
+        if (data.length == 0) return;
+        if (data.length > MAX_FILE) { toast("File too big (" + data.length / 1024 + " KB)"); return; }
+        String fid = Integer.toHexString(0x1000 + rnd.nextInt(0xEFFF));
+        int n = (data.length + CHUNK - 1) / CHUNK;
+        File f = new File(getFilesDir(), "tx_" + fid + ext(type));
+        try (FileOutputStream o = new FileOutputStream(f)) { o.write(data); } catch (Exception ignored) { }
+
+        LinearLayout box = bubbleBox(true);
+        box.addView(text(kindName(type) + " · " + data.length / 1024 + " KB · " + n + " parts", 12, true, Color.rgb(220, 235, 255)));
+        box.addView(mediaView(type, f, true));
+        TextView st = routeText("sending 0/" + n + " · phone → " + phoneLink(), true);
+        box.addView(st);
+        addToChat(box);
+        txFiles.put(fid, st);
+
+        int est = tcpUp ? Math.max(1, n / 60) : Math.max(1, n / 12);
+        log("File " + fid + ": " + kindName(type) + " " + data.length + " B in " + n + " parts (~" + est + " s by " + phoneLink() + ")");
+        send("FILE " + chatTo + " " + fid + " 0 " + n + " " + type + ";" + myName() + ";" + data.length);
+        for (int i = 1; i <= n; i++) {
+            int from = (i - 1) * CHUNK, len = Math.min(CHUNK, data.length - from);
+            String b64 = Base64.encodeToString(data, from, len, Base64.NO_WRAP);
+            final int k = i;
+            send("FILE " + chatTo + " " + fid + " " + i + " " + n + " " + b64, () -> {
+                if (k % 5 == 0 || k == n) st.setText("sending " + k + "/" + n + " · phone → " + phoneLink());
+            });
+        }
+    }
+
+    View mediaView(String type, File f, boolean out) {
+        if (type.equals("img")) {
+            ImageView iv = new ImageView(this);
+            Bitmap b = BitmapFactory.decodeFile(f.getAbsolutePath());
+            if (b != null) iv.setImageBitmap(b);
+            iv.setAdjustViewBounds(true);
+            iv.setMaxWidth(dp(230));
+            iv.setMaxHeight(dp(260));
+            iv.setPadding(0, dp(4), 0, dp(4));
+            iv.setOnClickListener(v -> showImage(f));
+            return iv;
+        }
+        Button b = pill(type.equals("aud") ? "▶  Play voice" : "▶  Play video", out ? Color.rgb(25, 90, 200) : CARD, TXT,
+                v -> { if (type.equals("aud")) playAudio(f); else showVideo(f); });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+        lp.setMargins(0, dp(4), 0, dp(4));
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    void showImage(File f) {
+        Dialog d = new Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+        ImageView iv = new ImageView(this);
+        iv.setImageBitmap(BitmapFactory.decodeFile(f.getAbsolutePath()));
+        iv.setOnClickListener(v -> d.dismiss());
+        d.setContentView(iv);
+        d.show();
+    }
+
+    void playAudio(File f) {
+        try {
+            if (player != null) { player.release(); player = null; }
+            player = new MediaPlayer();
+            player.setDataSource(f.getAbsolutePath());
+            player.prepare();
+            player.start();
+            toast("Playing " + Math.max(1, player.getDuration() / 1000) + " s");
+        } catch (Exception e) { toast("Cannot play: " + e.getMessage()); }
+    }
+
+    void showVideo(File f) {
+        Dialog d = new Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+        FrameLayout fl = new FrameLayout(this);
+        VideoView vv = new VideoView(this);
+        fl.addView(vv, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
+        fl.setOnClickListener(v -> d.dismiss());
+        d.setContentView(fl);
+        vv.setVideoPath(f.getAbsolutePath());
+        vv.setOnErrorListener((mp, w, e) -> { toast("Cannot play this video"); d.dismiss(); return true; });
+        vv.setOnCompletionListener(mp -> d.dismiss());
+        d.show();
+        vv.start();
+    }
+
+    /** A part of a file arrived from the board. */
+    void onFilePart(JSONObject o, String phoneVia) {
+        String from = o.optString("from"), fid = o.optString("fid");
+        String key = from + ":" + fid;
+        RxFile rf = rxFiles.get(key);
+        int i = o.optInt("i"), n = o.optInt("n");
+        if (rf == null) {
+            if (n <= 0 || n > MAX_FILE / CHUNK + 2) return;
+            rf = new RxFile();
+            rf.from = from;
+            rf.fn = o.optString("fn");
+            rf.n = n;
+            rf.parts = new String[n + 1];
+            rxFiles.put(key, rf);
+            rf.box = bubbleBox(false);
+            rf.box.addView(text("…", 12, true, ACC));
+            rf.status = routeText("receiving 0/" + n, false);
+            rf.box.addView(rf.status);
+            addToChat(rf.box);
+        }
+        if (rf.done || i < 0 || i > rf.n) return;
+        rf.last = System.currentTimeMillis();
+        rf.via = o.optString("via");
+        rf.rssi = o.optInt("rssi");
+        rf.path = o.optString("p");
+        if (rf.parts[i] == null) {
+            rf.parts[i] = o.optString("d");
+            if (i > 0) rf.got++;
+        }
+        if (i == 0) {
+            String[] m = rf.parts[0].split(";");
+            if (m.length >= 2) { rf.type = m[0]; rf.user = m[1]; }
+        }
+        final RxFile r = rf;
+        ((TextView) rf.box.getChildAt(0)).setText(kindName(r.type) + " from " + r.user + " @ " + boardLabel(r.from, r.fn));
+        if (rf.got == rf.n) finishFile(rf, phoneVia);
+        else if (rf.got % 5 == 0 || i == 0) rf.status.setText("receiving " + rf.got + "/" + rf.n + " · " + viaName(rf.via) + rssiTxt(o));
+    }
+
+    void finishFile(RxFile rf, String phoneVia) {
+        rf.done = true;
+        ByteArrayOutputStream all = new ByteArrayOutputStream();
+        try {
+            for (int i = 1; i <= rf.n; i++) all.write(Base64.decode(rf.parts[i], Base64.NO_WRAP));
+        } catch (Exception e) {
+            rf.status.setText("✗ damaged file");
+            return;
+        }
+        if (rf.type.equals("?")) rf.type = "img";
+        File f = new File(getFilesDir(), "rx_" + rf.from + "_" + System.currentTimeMillis() + ext(rf.type));
+        try (FileOutputStream o = new FileOutputStream(f)) { o.write(all.toByteArray()); } catch (Exception ignored) { }
+        rf.parts = null;
+        rf.box.addView(mediaView(rf.type, f, false), 1);
+        String route = "✓ " + all.size() / 1024 + " KB · " + (rf.via.equals("local") ? "same board" :
+                pathTxt(rf.path) + " · " + viaName(rf.via) + (rf.rssi != 0 ? " " + rf.rssi + " dBm" : "")) + " → phone by " + phoneVia;
+        rf.status.setText(route);
+        log("File from " + rf.from + " complete: " + route);
+    }
+
+    /** Mark files that stopped arriving. */
+    final Runnable fileWatch = new Runnable() {
+        @Override
+        public void run() {
+            long now = System.currentTimeMillis();
+            for (RxFile rf : rxFiles.values()) {
+                if (!rf.done && !rf.failed && now - rf.last > 25000) {
+                    rf.failed = true;
+                    rf.status.setText("✗ incomplete: " + rf.got + "/" + rf.n + " parts arrived (signal too weak?)");
+                }
+            }
+            ui.postDelayed(this, 3000);
+        }
+    };
+
+    // ================================================================
+    //  Boards page
     // ================================================================
     void renderBoards() {
         boardsList.removeAllViews();
-        boardsList.setPadding(dp(10), dp(6), dp(10), dp(20));
+        boardsList.setPadding(dp(12), dp(8), dp(12), dp(24));
         if (lastStatus == null) {
-            boardsList.addView(text("Connect to a board first (Settings → Connect, or join its Wi-Fi).", 14, false, DIM));
+            LinearLayout c = card("Not connected", ORANGE, "Go to Settings → Connect, or join a board's Wi-Fi hotspot.", null);
+            boardsList.addView(c);
             return;
         }
         JSONObject s = lastStatus;
@@ -623,7 +1101,7 @@ public class MainActivity extends Activity {
         me.append("Wi-Fi ").append(s.optInt("wifi") == 1 ? s.optDouble("wtx") + " dBm · ch " + s.optInt("ch") : "OFF")
                 .append(" · BLE ").append(s.optInt("btx")).append(" dBm").append(s.optInt("blelr") == 1 ? " LR" : "")
                 .append("\nTemp ").append(s.optDouble("temp")).append(" °C · RAM ").append(s.optInt("heap"))
-                .append(" KB · up ").append(s.optLong("up") / 60).append(" min")
+                .append(" KB · up ").append(s.optLong("up") / 60).append(" min · fw ").append(s.optString("fw"))
                 .append("\nRelayed ").append(s.optLong("relayed")).append(" · rejected ").append(s.optLong("rejected"));
         JSONArray us = s.optJSONArray("users");
         me.append("\nPhones: ");
@@ -634,11 +1112,11 @@ public class MainActivity extends Activity {
         }
         if (s.optInt("bo") == 1) me.append("\n⚠ Power dip reset - Wi-Fi TX lowered to 8.5 dBm");
         if (s.optInt("netdef") == 1) me.append("\n⚠ Default network key - change it in Settings");
-        boardsList.addView(card("● " + boardLabel(myBoard, myNick) + "  · your board", GREEN, me.toString(), null));
+        boardsList.addView(card("● " + boardLabel(myBoard, myNick) + "   your board", GREEN, me.toString(), null));
 
         JSONArray pa = s.optJSONArray("peers");
         if (pa == null || pa.length() == 0) {
-            boardsList.addView(text("No other boards seen yet. Same channel + same network key needed.", 13, false, DIM));
+            boardsList.addView(text("No other boards seen yet. They need the same channel and network key.", 13, false, DIM));
             return;
         }
         for (int i = 0; i < pa.length(); i++) {
@@ -653,21 +1131,21 @@ public class MainActivity extends Activity {
             String extra = remoteInfo.get(id);
             if (extra != null) d.append("\n").append(extra);
             LinearLayout btns = row(
-                    btn("Details", v -> remote(id, "GET")),
-                    btn("Control", v -> remoteControl(id, p.optString("nick"))),
-                    btn("Chat", v -> { chatTo = id; prefs.edit().putString("to", id).apply(); updateToButton(); showPage(0); }));
+                    pill("Details", CARD2, TXT, v -> remote(id, "GET")),
+                    pill("Control", CARD2, TXT, v -> remoteControl(id, p.optString("nick"))),
+                    pill("Chat", BLUE, Color.WHITE, v -> { chatTo = id; prefs.edit().putString("to", id).apply(); updateToButton(); showPage(0); }));
             boardsList.addView(card("● " + boardLabel(id, p.optString("nick")), dot, d.toString(), btns));
         }
     }
 
     LinearLayout card(String title, int dotColor, String body, View extra) {
         LinearLayout c = vbox();
-        c.setBackground(round(CARD, 14));
-        c.setPadding(dp(12), dp(10), dp(12), dp(10));
+        c.setBackground(round(CARD, 18));
+        c.setPadding(dp(14), dp(12), dp(14), dp(12));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-        lp.setMargins(0, dp(5), 0, dp(5));
+        lp.setMargins(0, dp(6), 0, dp(6));
         c.setLayoutParams(lp);
-        c.addView(text(title, 15, true, dotColor));
+        c.addView(text(title, 16, true, dotColor));
         c.addView(text(body, 13, false, TXT));
         if (extra != null) c.addView(extra);
         return c;
@@ -728,28 +1206,34 @@ public class MainActivity extends Activity {
     }
 
     // ================================================================
-    //  Packets tab
+    //  Packets page
     // ================================================================
     void toggleMon() {
         if (!connected()) { toast("Not connected"); return; }
         monOn = !monOn;
         send("MON " + (monOn ? 1 : 0));
-        bMon.setText(monOn ? "■ Stop monitor" : "▶ Start monitor");
+        bMon.setText(monOn ? "■  Stop monitor" : "▶  Start monitor");
+        bMon.setBackground(round(monOn ? RED : BLUE, 20));
+    }
+
+    boolean pktMatch(JSONObject o) {
+        return pktFilter.equals("all") || pktFilter.equals(o.optString("k")) || pktFilter.equals(o.optString("d"));
     }
 
     void addPacket(JSONObject o) {
         packets.add(0, o);
         while (packets.size() > 150) packets.remove(packets.size() - 1);
-        if (pktFilter.equals("all") || pktFilter.equals(o.optString("k")) || pktFilter.equals(o.optString("d")))
-            pktList.addView(pktView(o), 0);
+        if (pktMatch(o)) pktList.addView(pktView(o), 0);
         while (pktList.getChildCount() > 150) pktList.removeViewAt(pktList.getChildCount() - 1);
     }
 
     void renderPackets() {
         pktList.removeAllViews();
-        for (JSONObject o : packets) {
-            if (pktFilter.equals("all") || pktFilter.equals(o.optString("k")) || pktFilter.equals(o.optString("d")))
-                pktList.addView(pktView(o));
+        for (JSONObject o : packets) if (pktMatch(o)) pktList.addView(pktView(o));
+        if (packets.isEmpty()) {
+            TextView t = text(monOn ? "Waiting for packets…" : "Tap Start monitor to see every packet that passes your board.", 13, false, DIM);
+            t.setPadding(dp(4), dp(12), dp(4), 0);
+            pktList.addView(t);
         }
     }
 
@@ -757,12 +1241,12 @@ public class MainActivity extends Activity {
         String d = o.optString("d");
         TextView t = text("", 11, false, TXT);
         t.setTypeface(Typeface.MONOSPACE);
-        t.setPadding(dp(9), dp(6), dp(9), dp(6));
+        t.setPadding(dp(10), dp(8), dp(10), dp(8));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
         lp.setMargins(0, dp(3), 0, dp(3));
         t.setLayoutParams(lp);
         if (d.equals("rej")) {
-            t.setBackground(round(Color.rgb(60, 28, 28), 10));
+            t.setBackground(round(Color.rgb(64, 28, 30), 12));
             t.setText("REJECTED from " + o.optString("from") + "  [" + viaName(o.optString("via")) + " " + o.optInt("r")
                     + " dBm]\nnot our network key · " + o.optInt("n") + " B · dropped");
             return t;
@@ -775,11 +1259,12 @@ public class MainActivity extends Activity {
             case "R": kind = "REPLY"; break;
             case "P": kind = "PRESENCE"; break;
             case "H": kind = "HELLO"; break;
+            case "F": kind = "FILE"; break;
             default: kind = o.optString("k");
         }
         String dir = d.equals("tx") ? "SENT" : d.equals("fwd") ? "RELAY" : "RECV";
         String to = o.optString("to").equals("0000") ? "all" : o.optString("to");
-        t.setBackground(round(CARD, 10));
+        t.setBackground(round(CARD, 12));
         t.setText(dir + " " + kind + "  " + o.optString("s") + " → " + to + "   [" + viaName(o.optString("via"))
                 + (o.optInt("r") != 0 ? " " + o.optInt("r") + " dBm" : "") + "]\n"
                 + o.optString("b") + "\npath " + pathTxt(o.optString("p")) + " · ttl " + o.optInt("ttl") + " · "
@@ -1045,13 +1530,20 @@ public class MainActivity extends Activity {
 
     void resetOps() { synchronized (ops) { ops.clear(); opBusy = false; } }
 
-    void send(String cmd) {
+    void send(String cmd) { send(cmd, null); }
+
+    /** Send a command; onSent runs when it has left the phone (used for file progress). */
+    void send(String cmd, Runnable onSent) {
         cmd = cmd.trim().replace('\n', ' ');
         if (cmd.isEmpty()) return;
         if (!connected()) { toast("Not connected"); return; }
         final String c = cmd;
-        if (!c.equals("GET")) log("> " + c.replaceAll("^(RCMD \\S+ )\\S+", "$1****") + "   [phone → board by " + (tcpUp ? "Wi-Fi" : "Bluetooth") + "]");
-        if (tcpUp) { io.execute(() -> tcpWrite(c)); return; }
+        boolean quiet = c.equals("GET") || (c.startsWith("FILE ") && !c.matches("^FILE \\S+ \\S+ 0 .*"));
+        if (!quiet) log("> " + c.replaceAll("^(RCMD \\S+ )\\S+", "$1****") + "   [phone → board by " + (tcpUp ? "Wi-Fi" : "Bluetooth") + "]");
+        if (tcpUp) {
+            io.execute(() -> { tcpWrite(c); if (onSent != null) ui.post(onSent); });
+            return;
+        }
         if (gatt == null || rxChr == null) return;
         final byte[] data = c.getBytes(StandardCharsets.UTF_8);
         enqueue(() -> {
@@ -1064,7 +1556,8 @@ public class MainActivity extends Activity {
                 rxChr.setValue(data);
                 ok = gatt.writeCharacteristic(rxChr);
             }
-            if (!ok) { log("Bluetooth write failed: " + c); opDone(); }
+            if (!ok) { log("Bluetooth write failed: " + (quiet ? "file part" : c)); opDone(); }
+            else if (onSent != null) ui.post(onSent);
         });
     }
 
@@ -1232,7 +1725,7 @@ public class MainActivity extends Activity {
                     String who = o.optString("u") + " @ " + from + (to.equals("0000") ? " (to all)" : "");
                     String route = o.optString("via").equals("local") ? "same board → phone by " + phoneVia
                             : pathTxt(o.optString("p")) + " · " + viaName(o.optString("via")) + rssiTxt(o) + " → phone by " + phoneVia;
-                    bubble(who + "\n" + o.optString("text"), route, false, false);
+                    textBubble(who, o.optString("text"), route, false);
                     log("← chat mid " + o.optInt("mid") + ": " + route);
                     break;
                 }
@@ -1243,7 +1736,7 @@ public class MainActivity extends Activity {
                             + (o.optString("to").equals("0000") ? " → everyone" : " → " + o.optString("to"));
                     if (b != null) {
                         bubbleByMid.put(o.optInt("mid"), b);
-                        ui.post(() -> b.setText(b.getText().toString().replaceAll("\nsending….*$", "") + "\n" + r));
+                        b.setText(r);
                     }
                     log("→ " + (o.has("cmd") ? "command \"" + o.optString("cmd") + "\"" : "msg " + o.optInt("mid")) + ": " + r);
                     break;
@@ -1282,6 +1775,16 @@ public class MainActivity extends Activity {
                     break;
                 }
                 case "pkt": addPacket(o); break;
+                case "fch": onFilePart(o, phoneVia); break;
+                case "fsent": {
+                    TextView st = txFiles.get(o.optString("fid"));
+                    String r = "phone → " + boardLabel(myBoard, myNick) + " → " + viaName(o.optString("via"))
+                            + (o.optString("to").equals("0000") ? " → everyone" : " → " + o.optString("to"));
+                    if (st != null && o.optInt("i") == o.optInt("n")) st.setText("✓ all " + o.optInt("n") + " parts sent · " + r);
+                    if (o.optInt("i") == 0) log("File " + o.optString("fid") + " started: " + r);
+                    else log("File " + o.optString("fid") + " sent: " + r);
+                    break;
+                }
                 default: log(line);
             }
         } catch (Exception e) {
@@ -1310,8 +1813,8 @@ public class MainActivity extends Activity {
             if (p != null && !"lost".equals(p.optString("via"))) live++;
         }
         JSONArray us = o.optJSONArray("users");
-        tNet.setText("🔒 " + (o.optInt("netdef") == 1 ? "default key!" : "private") + " · my board " + boardLabel(myBoard, myNick)
-                + " · " + live + " other boards · " + (us != null ? us.length() : 0) + " phones here");
+        tNet.setText((o.optInt("netdef") == 1 ? "⚠ default key" : "🔒 private") + " · " + live + " boards · "
+                + (us != null ? us.length() : 0) + " phones");
         renderBoards();
 
         String k = String.valueOf(o.optLong("key", 8989));

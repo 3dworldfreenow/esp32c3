@@ -21,6 +21,7 @@
  *   MSG <id|0> <text>              chat (0 = everyone)
  *   RCMD <id> <passkey> <command>  run GET / SET k v / RESTART on another board
  *   SET <key> <value>              wifi wtx wmode ch ssid pass btx blelr name nick key netkey id web
+ *   FILE <id|0> <fid> <i> <n> <data>   photo / voice / video in chunks (i=0: "type;name;bytes")
  *   SCAN  UNPAIR  RESTART
  */
 
@@ -167,7 +168,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.0"
+#define FW_VERSION "3.1"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -232,6 +233,8 @@ struct Peer {
   uint32_t lastSeen = 0, neighSeen = 0, udpSeen = 0;
   int rssi = 0, hops = 0, users = 0;
   IPAddress ip;
+  uint8_t mac[6] = {0};    // for ESP-NOW unicast (radio-level resend)
+  bool hasMac = false;
   String via = "lost";
 };
 #define MAX_PEERS 16
@@ -496,7 +499,25 @@ String monJson(const char *dir, const Frame &f, const String &via, int rssi, int
          ",\"ttl\":" + String(f.ttl) + ",\"p\":" + q(f.path) + ",\"b\":" + q(b) + "}\n";
 }
 
-// Send a frame; uses the near Wi-Fi link when dst is a direct Wi-Fi neighbour.
+// File chunk frames carry "fid|index|count|data"; only index 0 (meta) is shown in the monitor
+bool isBulk(const Frame &f) {
+  if (f.type != 'F') return false;
+  int a = f.body.indexOf('|');
+  return a < 0 || f.body.substring(a + 1, f.body.indexOf('|', a + 1)) != "0";
+}
+
+esp_err_t espNowSendRetry(const uint8_t *mac, const uint8_t *data, size_t n) {
+  esp_err_t e = ESP_FAIL;
+  for (int i = 0; i < 6; i++) {
+    e = esp_now_send(mac, data, n);
+    if (e != ESP_ERR_ESPNOW_NO_MEM) break;
+    delay(4);   // radio queue full - wait a moment
+  }
+  return e;
+}
+
+// Send a frame; uses the near Wi-Fi link when dst is a direct Wi-Fi neighbour,
+// ESP-NOW unicast (with automatic resend) when dst is a direct ESP-NOW neighbour, else broadcast.
 String radioSend(const Frame &f) {
   if (!cfg.wifiOn) return "off";
   String plain = plainOf(f);
@@ -514,10 +535,20 @@ String radioSend(const Frame &f) {
     udp.write(out, n);
     if (udp.endPacket()) via = "wifi";
     else esp_now_send(BCAST, out, n);
+  } else if (p && isNeighbor(*p) && p->hasMac) {
+    if (!esp_now_is_peer_exist(p->mac)) {
+      esp_now_peer_info_t pi = {};
+      memcpy(pi.peer_addr, p->mac, 6);
+      pi.channel = 0;
+      pi.ifidx = WIFI_IF_STA;
+      esp_now_add_peer(&pi);
+    }
+    if (espNowSendRetry(p->mac, out, n) != ESP_OK) espNowSendRetry(BCAST, out, n);
   } else {
-    esp_now_send(BCAST, out, n);
+    espNowSendRetry(BCAST, out, n);
   }
-  if (f.type != 'H' && anyMon()) toMon(monJson(f.src == cfg.id ? "tx" : "fwd", f, via, 0, n));
+  if (f.type == 'F') delay(6);   // pace file chunks so the receiver keeps up
+  if (f.type != 'H' && !isBulk(f) && anyMon()) toMon(monJson(f.src == cfg.id ? "tx" : "fwd", f, via, 0, n));
   return via;
 }
 
@@ -743,7 +774,10 @@ void processRaw(const uint8_t *data, int len, const char *via, int rssi, IPAddre
     p->neighSeen = millis();
     p->hops = 1;
     if (isWifi) { p->ip = ip; p->udpSeen = millis(); }
-    else p->rssi = rssi;
+    else {
+      p->rssi = rssi;
+      if (mac && (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5])) { memcpy(p->mac, mac, 6); p->hasMac = true; }
+    }
   } else if (!isNeighbor(*p)) {
     p->hops = hops;
   }
@@ -755,7 +789,7 @@ void processRaw(const uint8_t *data, int len, const char *via, int rssi, IPAddre
     return;
   }
   if (markSeen(f.src, f.mid)) return;
-  if (anyMon()) toMon(monJson("rx", f, via, rssi, len));
+  if (!isBulk(f) && anyMon()) toMon(monJson("rx", f, via, rssi, len));
 
   String fullPath = f.path + ">" + hexId(cfg.id);
   bool forMe = f.dst == cfg.id || f.dst == 0;
@@ -787,6 +821,13 @@ void processRaw(const uint8_t *data, int len, const char *via, int rssi, IPAddre
       String res = (b[0].toInt() == (long)cfg.key) ? remoteCommand(b[1]) : String("{\"ok\":0,\"msg\":\"wrong passkey\"}");
       sendNew('R', f.src, String(f.mid) + "|" + res);
       toAll(info("Board " + hexId(f.src) + " ran: " + b[1]));
+    } else if (f.type == 'F') {              // file chunk: fid|index|count|data
+      String b[4];
+      if (splitBar(f.body, b, 4) == 4) {
+        toAll("{\"t\":\"fch\",\"from\":" + q(hexId(f.src)) + ",\"fn\":" + q(p->nick) + ",\"to\":" + q(hexId(f.dst)) +
+              ",\"fid\":" + q(b[0]) + ",\"i\":" + b[1] + ",\"n\":" + b[2] + ",\"d\":" + q(b[3]) + ",\"via\":\"" + via +
+              "\",\"rssi\":" + String(rssi) + ",\"p\":" + q(fullPath) + "}\n");
+      }
     } else if (f.type == 'R' && f.dst == cfg.id) {   // reply: mid|json
       String b[2];
       splitBar(f.body, b, 2);
@@ -985,6 +1026,30 @@ void handleCommand(int u, String line) {
     uint16_t mid = sendNew('M', dst, me.name + "|" + text, &via);
     addPending(mid, u);
     sendUser(u, "{\"t\":\"sent\",\"mid\":" + String(mid) + ",\"to\":" + q(hexId(dst)) + ",\"via\":\"" + via + "\"}\n");
+  }
+  else if (cmd == "FILE") {   // FILE <id|0> <fid> <index> <count> <data>  (index 0 = "type;name;bytes")
+    String a[5];
+    String r = rest;
+    for (int i = 0; i < 4; i++) {
+      int sp2 = r.indexOf(' ');
+      if (sp2 < 0) { sendUser(u, err("use: FILE id fid index count data")); return; }
+      a[i] = r.substring(0, sp2);
+      r = r.substring(sp2 + 1);
+    }
+    a[4] = r;
+    uint16_t dst = parseId(a[0]);
+    String body = a[1] + "|" + a[2] + "|" + a[3] + "|" + a[4];
+    if (dst == 0 || dst == cfg.id) {   // phones on this board get it directly
+      toAll("{\"t\":\"fch\",\"from\":" + q(hexId(cfg.id)) + ",\"fn\":" + q(cfg.nick) + ",\"to\":" + q(hexId(dst)) +
+            ",\"fid\":" + q(a[1]) + ",\"i\":" + a[2] + ",\"n\":" + a[3] + ",\"d\":" + q(a[4]) +
+            ",\"via\":\"local\",\"rssi\":0,\"p\":" + q(hexId(cfg.id)) + "}\n", u);
+    }
+    String via = "local";
+    if (dst != cfg.id) sendNew('F', dst, body, &via);
+    if (a[2] == a[3] || a[2] == "0") {
+      sendUser(u, "{\"t\":\"fsent\",\"fid\":" + q(a[1]) + ",\"i\":" + a[2] + ",\"n\":" + a[3] + ",\"to\":" +
+                      q(hexId(dst)) + ",\"via\":\"" + via + "\"}\n");
+    }
   }
   else if (cmd == "RCMD") {   // RCMD <id> <passkey> <command>
     String a[3];
@@ -1224,7 +1289,7 @@ void setup() {
   Serial.begin(115200);
   delay(500);
   evQueue = xQueueCreate(8, sizeof(Ev));
-  pktQueue = xQueueCreate(10, sizeof(Pkt));
+  pktQueue = xQueueCreate(24, sizeof(Pkt));
   for (int i = 0; i < MAX_TCP; i++) tcpUser[i] = -1;
   loadSettings();
 
