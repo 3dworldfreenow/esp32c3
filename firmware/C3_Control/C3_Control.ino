@@ -170,7 +170,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.7"
+#define FW_VERSION "3.8"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -1521,6 +1521,13 @@ void startBle() {
   bleSec.setStaticPassKey(cfg.key);
   bleSec.setIOCapability(BLEIOCapability::DisplayOnly);
   bleSec.setAuthenticationMode(true, true, true);
+  bleSec.onPassKeyDisplay([](const BLEConnInfo &conn, uint32_t pk) {
+    Serial.printf("[ble] phone asks for passkey - type %06lu\n", (unsigned long)pk);
+  });
+  bleSec.onAuthenticationComplete([](const BLEConnInfo &conn, bool ok) {
+    Serial.printf("[ble] pairing %s\n", ok ? "OK" : "FAILED (forget the board on the phone and try again)");
+    if (ok) { Ev e = {}; e.kind = 4; e.conn = conn.getHandle(); xQueueSend(evQueue, &e, 0); }
+  });
 
   bleServer = BLE.createServer();
   bleServer.onConnect([](BLEServer &s, const BLEConnInfo &c) {
@@ -1818,7 +1825,9 @@ void handleBleEvent(const Ev &e) {
       users[u].refs = 1;
       users[u].authed = true;   // Bluetooth link is passkey-paired
     }
+#if !C3_BLE4
     if (cfg.bleLr) { phyConn = e.conn; phyAt = millis(); }
+#endif
     if (bleRefs() < MAX_BLE) bleStartAdv();   // let more phones join
   } else if (e.kind == 2) {
     int u = bleUser(e.conn);
@@ -1827,6 +1836,8 @@ void handleBleEvent(const Ev &e) {
   } else if (e.kind == 3) {
     int u = bleUser(e.conn);
     if (u >= 0) users[u].mtu = e.mtu;
+  } else if (e.kind == 4) {   // paired: now it is safe to ask for Long Range
+    if (cfg.bleLr) { phyConn = e.conn; phyAt = millis(); }
   } else {
     handleCommand(bleUser(e.conn), String(e.text));
   }
@@ -1902,7 +1913,7 @@ void loop() {
   while (xQueueReceive(evQueue, &e, 0) == pdTRUE) handleBleEvent(e);
 
   // ask the newest Bluetooth phone for Long Range (Coded PHY) after pairing settles
-  if (phyConn != 0xFFFF && millis() - phyAt > 2500) {
+  if (phyConn != 0xFFFF && millis() - phyAt > 1500) {
     bleRequestPhy(phyConn, 3);
     phyConn = 0xFFFF;
   }
