@@ -169,7 +169,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.4"
+#define FW_VERSION "3.5"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -624,7 +624,9 @@ String statusJson(int u) {
   j += ",\"wifi\":" + String(cfg.wifiOn ? 1 : 0);
   j += ",\"ssid\":" + q(cfg.ssid) + ",\"ip\":" + q(apIP().toString());
   j += ",\"open\":" + String(cfg.pass.length() >= 8 ? 0 : 1);
-  j += ",\"ch\":" + String(cfg.ch);
+  uint8_t realCh = 0; wifi_second_chan_t sc2;
+  if (cfg.wifiOn) esp_wifi_get_channel(&realCh, &sc2);
+  j += ",\"ch\":" + String(realCh ? realCh : cfg.ch);
   j += ",\"wtx\":" + String(cfg.wifiOn ? WiFi.getTxPower() / 4.0 : cfg.wtx, 2);
   j += ",\"wmode\":" + String(cfg.wmode);
   j += ",\"cl\":" + apClientsJson();
@@ -1120,6 +1122,20 @@ void linkTask() {
     }
   }
 
+  // connected to something we did not choose (an old saved router)? leave it - it drags our channel away
+  if (WiFi.isConnected() && !nearTarget) {
+    Serial.printf("[radio] leaving unknown network %s (ch %d)\n", WiFi.SSID().c_str(), WiFi.channel());
+    WiFi.disconnect(false, true);
+  }
+  // hotspot drifted off our channel while not linked to a board -> restart it on the right channel
+  if (!WiFi.isConnected() && !nearTarget) {
+    uint8_t ch = 0; wifi_second_chan_t sc;
+    if (esp_wifi_get_channel(&ch, &sc) == ESP_OK && ch && ch != cfg.ch) {
+      Serial.printf("[radio] channel %u -> back to %d\n", ch, cfg.ch);
+      esp_wifi_set_channel(cfg.ch, WIFI_SECOND_CHAN_NONE);
+    }
+  }
+
   // near: the board with the higher ID joins the lower ID's hotspot
   if (WiFi.isConnected()) {
     if (WiFi.RSSI() < FAR_RSSI) {
@@ -1176,8 +1192,10 @@ void startWifi() {
   if (!cfg.wifiOn) return;
   Serial.println("[boot] starting Wi-Fi");
 
+  WiFi.persistent(false);                 // never save router logins
   WiFi.mode(WIFI_AP_STA);
   WiFi.setAutoReconnect(false);
+  WiFi.disconnect(false, true);           // forget any router remembered from older sketches
   const char *pw = cfg.pass.length() >= 8 ? cfg.pass.c_str() : nullptr;
   WiFi.softAP(cfg.ssid.c_str(), pw, cfg.ch, 0, 10);   // up to 10 phones
   WiFi.softAPConfig(apIP(), apIP(), IPAddress(255, 255, 255, 0));
