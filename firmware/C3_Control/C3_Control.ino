@@ -1532,8 +1532,11 @@ void bleDeleteBonds() {
 void bleDisconnect(uint16_t conn) { if (bleServer) bleServer->disconnect(bleServer->getConnId()); }
 void bleRequestPhy(uint16_t conn, int phy) { }   // the phone app asks for Long Range itself
 
-#if defined(CONFIG_BLUEDROID_ENABLED) && defined(SOC_BLE_50_SUPPORTED)
+#include "soc/soc_caps.h"
+#include "sdkconfig.h"
+#if defined(CONFIG_BLUEDROID_ENABLED) && (defined(SOC_BLE_50_SUPPORTED) || defined(CONFIG_BT_BLE_50_FEATURES_SUPPORTED))
 #define C3_BTLINK 1
+#pragma message("C3 Control: Bluetooth Long Range board link is ON for this core")
 // ----------------------------------------------------------------------------
 //  Bluetooth Long Range board link (Coded PHY, S8)
 //  Instance 0: normal connectable advertising so phones can find and pair.
@@ -1679,6 +1682,7 @@ void bleStartAdv() { esp_ble_gap_ext_adv_start(1, &btAdvInst[0]); }   // phones 
 
 #else
 #define C3_BTLINK 0
+#pragma message("C3 Control: Bluetooth Long Range board link is OFF (core needs Bluedroid + BLE 5)")
 void bleStartAdv() { BLEDevice::startAdvertising(); }
 bool btLinkReady() { return false; }
 bool btLinkQueue(const uint8_t *frame, size_t n) { return false; }
