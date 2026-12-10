@@ -41,6 +41,21 @@ jobs:
           name: C3_Control-firmware
           path: out/C3_Control/*.merged.bin
 
+  firmware-core3:
+    name: Compile firmware on core 3.3
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install ESP32 core 3.3
+        run: |
+          URL=https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index --additional-urls $URL
+          arduino-cli core install esp32:esp32@3.3.13 --additional-urls $URL
+      - name: Compile C3_Control
+        run: |
+          arduino-cli compile --fqbn esp32:esp32:makergo_c3_supermini:PartitionScheme=huge_app firmware/C3_Control
+
   android:
     name: Build Android app
     runs-on: ubuntu-latest

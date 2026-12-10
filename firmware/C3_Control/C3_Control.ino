@@ -11,7 +11,7 @@
  *  - Remote status / settings of other boards (needs that board's passkey)
  *  - Packet monitor for the app
  *
- * Arduino IDE: esp32 core 4.0+, board "MakerGO ESP32 C3 SuperMini",
+ * Arduino IDE: esp32 core 3.3 or 4.x, board "MakerGO ESP32 C3 SuperMini",
  *              USB CDC On Boot: Enabled, Partition: Huge APP
  *
  * Phone commands (Bluetooth write or TCP line on port 8989), replies are JSON lines:
@@ -29,7 +29,18 @@
 #include <Preferences.h>
 #include <esp_wifi.h>
 #include <esp_now.h>
-#include <BLE.h>
+#include <esp_arduino_version.h>
+#if ESP_ARDUINO_VERSION_MAJOR >= 4
+#define C3_BLE4 1
+#include <BLE.h>            // Arduino core 4.x Bluetooth library
+#else
+#define C3_BLE4 0
+#include <BLEDevice.h>      // Arduino core 3.x Bluetooth library
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLESecurity.h>
+#include <BLE2902.h>
+#endif
 // ======================================================================
 //  Built-in crypto (ChaCha20 + SipHash) - was c3crypto.h
 // ======================================================================
@@ -169,9 +180,9 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 #define MAX_USERS 10
 #define DEFAULT_NETKEY "c3-net-change-me"
 
-static const BLEUUID SVC_UUID("c3c30001-8989-4c3c-a000-00000000c3c3");
-static const BLEUUID RX_UUID("c3c30002-8989-4c3c-a000-00000000c3c3");
-static const BLEUUID TX_UUID("c3c30003-8989-4c3c-a000-00000000c3c3");
+#define SVC_UUID_STR "c3c30001-8989-4c3c-a000-00000000c3c3"
+#define RX_UUID_STR "c3c30002-8989-4c3c-a000-00000000c3c3"   // phone writes commands
+#define TX_UUID_STR "c3c30003-8989-4c3c-a000-00000000c3c3"   // board sends replies
 static const uint8_t BCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
 Preferences prefs;
@@ -206,6 +217,7 @@ struct User {
   uint16_t mtu = 23;
   bool authed = false;
   bool mon = false;
+  int refs = 0;          // Bluetooth phones sharing this user (core 3.x)
   String name;
 };
 User users[MAX_USERS];
@@ -255,9 +267,17 @@ QueueHandle_t pktQueue;
 struct Ev { uint8_t kind; uint16_t conn; uint16_t mtu; char text[220]; };   // 0 write 1 conn 2 disc 3 mtu
 QueueHandle_t evQueue;
 
-BLEServer bleServer;
-BLECharacteristic txChr;
-BLESecurity bleSec;
+// Bluetooth helpers (implemented further down for core 3.x and 4.x)
+void bleNotify(uint16_t conn, const uint8_t *p, size_t n);
+uint16_t bleMtu(uint16_t conn, uint16_t cached);
+int bleGetPower();
+void bleSetPower(int dbm);
+void bleSetPasskey(uint32_t key);
+void bleDeleteBonds();
+void bleDisconnect(uint16_t conn);
+void bleStartAdv();
+void bleRequestPhy(uint16_t conn, int phy);
+void startBle();
 uint16_t phyConn = 0xFFFF;
 uint32_t phyAt = 0;
 
@@ -337,13 +357,14 @@ void sendUser(int u, const String &msg) {
   if (u < 0 || u >= MAX_USERS) return;
   User &x = users[u];
   if (x.kind == 1) {
-    size_t chunk = x.mtu > 23 ? x.mtu - 3 : 20;
+    uint16_t m = bleMtu(x.conn, x.mtu);
+    size_t chunk = m > 23 ? m - 3 : 20;
     if (chunk > 240) chunk = 240;
     const uint8_t *p = (const uint8_t *)msg.c_str();
     size_t left = msg.length();
     while (left) {
       size_t n = left < chunk ? left : chunk;
-      txChr.notify(x.conn, p, n);
+      bleNotify(x.conn, p, n);
       p += n;
       left -= n;
       delay(6);
@@ -552,7 +573,7 @@ String apClientsJson() {
 String compactStatus() {
   return "{\"id\":" + q(hexId(cfg.id)) + ",\"nick\":" + q(cfg.nick) + ",\"wifi\":" + String(cfg.wifiOn ? 1 : 0) +
          ",\"ch\":" + String(cfg.ch) + ",\"wtx\":" + String(cfg.wifiOn ? WiFi.getTxPower() / 4.0 : cfg.wtx, 1) +
-         ",\"wm\":" + String(cfg.wmode) + ",\"btx\":" + String(BLE.getPower()) + ",\"u\":" +
+         ",\"wm\":" + String(cfg.wmode) + ",\"btx\":" + String(bleGetPower()) + ",\"u\":" +
          String(countKind(1) + countKind(2)) + ",\"temp\":" + String(temperatureRead(), 1) + ",\"heap\":" +
          String(ESP.getFreeHeap() / 1024) + ",\"up\":" + String(millis() / 1000) + ",\"fw\":\"" FW_VERSION "\"" +
          ",\"bo\":" + String(brownoutFallback ? 1 : 0) + "}";
@@ -570,7 +591,7 @@ String statusJson(int u) {
   j += ",\"wmode\":" + String(cfg.wmode);
   j += ",\"cl\":" + apClientsJson();
   j += ",\"near\":" + q(WiFi.isConnected() && nearTarget ? hexId(nearTarget) : String(""));
-  j += ",\"btx\":" + String(BLE.getPower());
+  j += ",\"btx\":" + String(bleGetPower());
   j += ",\"blelr\":" + String(cfg.bleLr ? 1 : 0);
   j += ",\"name\":" + q(cfg.name);
   j += ",\"key\":" + String(cfg.key);
@@ -621,7 +642,7 @@ String applySetting(const String &key, const String &val) {
   else if (key == "btx") {
     int v = val.toInt();
     if (v < -12 || v > 9) return "btx must be -12..9";
-    cfg.btx = v; prefs.putInt("btx", v); BLE.setPower(v);
+    cfg.btx = v; prefs.putInt("btx", v); bleSetPower(v);
   }
   else if (key == "blelr") { cfg.bleLr = val.toInt() != 0; prefs.putBool("blelr", cfg.bleLr); }
   else if (key == "name") {
@@ -636,7 +657,7 @@ String applySetting(const String &key, const String &val) {
   else if (key == "key") {
     long v = val.toInt();
     if (v < 0 || v > 999999) return "key must be 0..999999";
-    cfg.key = v; prefs.putUInt("key", v); bleSec.setStaticPassKey(v);
+    cfg.key = v; prefs.putUInt("key", v); bleSetPasskey(v);
   }
   else if (key == "netkey") {
     String v = clean(val, 32);
@@ -653,6 +674,11 @@ String applySetting(const String &key, const String &val) {
     if (cfg.name == "C3-" + hexId(cfg.id)) prefs.remove("name");
     if (cfg.nick == hexId(cfg.id)) prefs.remove("nick");
     return "ID saved - RESTART to use it";
+  }
+  else if (key == "phy") {   // 1=1M 2=2M 3=Long Range, for the Bluetooth phones of this board
+    int v = val.toInt();
+    if (v < 1 || v > 3) return "phy must be 1..3";
+    for (auto &x : users) if (x.kind == 1) bleRequestPhy(x.conn, v);
   }
   else if (key == "web") { cfg.web = val.toInt() != 0; prefs.putBool("web", cfg.web); }
   else return "unknown key " + key;
@@ -981,7 +1007,7 @@ void handleCommand(int u, String line) {
     if (me.authed) sendUser(u, statusJson(u));
   }
   else if (cmd == "SCAN") sendUser(u, wifiScanJson());
-  else if (cmd == "UNPAIR") { sendUser(u, info("all Bluetooth pairings removed")); delay(200); bleSec.deleteAllBonds(); }
+  else if (cmd == "UNPAIR") { sendUser(u, info("all Bluetooth pairings removed")); delay(200); bleDeleteBonds(); }
   else if (cmd == "RESTART") { toAll(info("board restarting")); delay(500); ESP.restart(); }
   else sendUser(u, err("unknown command"));
 }
@@ -989,6 +1015,31 @@ void handleCommand(int u, String line) {
 // ======================================================================
 //  Bluetooth
 // ======================================================================
+int bleRefs() {
+  int n = 0;
+  for (auto &x : users) if (x.kind == 1) n += x.refs;
+  return n;
+}
+
+#if C3_BLE4
+// ---------------- Arduino core 4.x ----------------
+static const BLEUUID SVC_UUID(SVC_UUID_STR);
+static const BLEUUID RX_UUID(RX_UUID_STR);
+static const BLEUUID TX_UUID(TX_UUID_STR);
+BLEServer bleServer;
+BLECharacteristic txChr;
+BLESecurity bleSec;
+
+void bleNotify(uint16_t conn, const uint8_t *p, size_t n) { txChr.notify(conn, p, n); }
+uint16_t bleMtu(uint16_t conn, uint16_t cached) { return cached; }
+int bleGetPower() { return BLE.getPower(); }
+void bleSetPower(int dbm) { BLE.setPower(dbm); }
+void bleSetPasskey(uint32_t key) { bleSec.setStaticPassKey(key); }
+void bleDeleteBonds() { bleSec.deleteAllBonds(); }
+void bleDisconnect(uint16_t conn) { bleServer.disconnect(conn); }
+void bleStartAdv() { BLE.startAdvertising(); }
+void bleRequestPhy(uint16_t conn, int phy) { bleServer.setPhy(conn, (BLEPhy)phy, (BLEPhy)phy); }
+
 void startBle() {
   BTStatus st = BLE.begin(cfg.name);
   if (!st) { Serial.printf("BLE init failed: %s\n", st.toString()); return; }
@@ -1034,18 +1085,113 @@ void startBle() {
   adv.start();
 }
 
+#else
+// ---------------- Arduino core 3.x ----------------
+// All Bluetooth phones share one user here (core 3.x has no per-phone callbacks).
+BLEServer *bleServer = nullptr;
+BLECharacteristic *txChr = nullptr;
+
+class SrvCb : public BLEServerCallbacks {
+  void onConnect(BLEServer *s) override { Ev e = {}; e.kind = 1; e.conn = 0; e.mtu = 23; xQueueSend(evQueue, &e, 0); }
+  void onDisconnect(BLEServer *s) override { Ev e = {}; e.kind = 2; e.conn = 0; xQueueSend(evQueue, &e, 0); }
+};
+
+class RxCb : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *c) override {
+    Ev e = {};
+    e.kind = 0;
+    e.conn = 0;
+    String v = c->getValue();
+    strncpy(e.text, v.c_str(), sizeof(e.text) - 1);
+    xQueueSend(evQueue, &e, 0);
+  }
+};
+
+void bleNotify(uint16_t conn, const uint8_t *p, size_t n) {
+  if (!txChr) return;
+  txChr->setValue(p, n);
+  txChr->notify();
+}
+uint16_t bleMtu(uint16_t conn, uint16_t cached) {
+  uint16_t m = bleServer ? bleServer->getPeerMTU(bleServer->getConnId()) : 23;
+  return m >= 23 ? m : 23;
+}
+int bleGetPower() { return BLEDevice::getPower(); }
+void bleSetPower(int dbm) {
+  esp_power_level_t l = dbm >= 9 ? ESP_PWR_LVL_P9 : dbm >= 6 ? ESP_PWR_LVL_P6 : dbm >= 3 ? ESP_PWR_LVL_P3
+                      : dbm >= 0 ? ESP_PWR_LVL_N0 : dbm >= -3 ? ESP_PWR_LVL_N3 : dbm >= -6 ? ESP_PWR_LVL_N6
+                      : dbm >= -9 ? ESP_PWR_LVL_N9 : ESP_PWR_LVL_N12;
+  BLEDevice::setPower(l, ESP_BLE_PWR_TYPE_DEFAULT);
+  BLEDevice::setPower(l, ESP_BLE_PWR_TYPE_ADV);
+  BLEDevice::setPower(l, ESP_BLE_PWR_TYPE_SCAN);
+}
+void bleSetPasskey(uint32_t key) { BLESecurity::setPassKey(true, key); }
+void bleDeleteBonds() {
+#ifdef CONFIG_BLUEDROID_ENABLED
+  int n = esp_ble_get_bond_device_num();
+  if (n <= 0) return;
+  esp_ble_bond_dev_t *list = (esp_ble_bond_dev_t *)malloc(sizeof(esp_ble_bond_dev_t) * n);
+  if (!list) return;
+  esp_ble_get_bond_device_list(&n, list);
+  for (int i = 0; i < n; i++) esp_ble_remove_bond_device(list[i].bd_addr);
+  free(list);
+#endif
+}
+void bleDisconnect(uint16_t conn) { if (bleServer) bleServer->disconnect(bleServer->getConnId()); }
+void bleStartAdv() { BLEDevice::startAdvertising(); }
+void bleRequestPhy(uint16_t conn, int phy) { }   // the phone app asks for Long Range itself
+
+void startBle() {
+  BLEDevice::init(cfg.name.c_str());
+  BLEDevice::setMTU(247);
+  bleSetPower(cfg.btx);
+
+  BLESecurity *sec = new BLESecurity();
+  sec->setPassKey(true, cfg.key);
+  sec->setCapability(ESP_IO_CAP_OUT);
+  sec->setAuthenticationMode(true, true, true);
+
+  bleServer = BLEDevice::createServer();
+  bleServer->setCallbacks(new SrvCb());
+  BLEService *svc = bleServer->createService(SVC_UUID_STR);
+  BLECharacteristic *rx = svc->createCharacteristic(RX_UUID_STR,
+      BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR | BLECharacteristic::PROPERTY_WRITE_AUTHEN);
+  txChr = svc->createCharacteristic(TX_UUID_STR,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY | BLECharacteristic::PROPERTY_READ_AUTHEN);
+#ifdef CONFIG_BLUEDROID_ENABLED
+  rx->setAccessPermissions(ESP_GATT_PERM_WRITE_ENC_MITM);
+  txChr->setAccessPermissions(ESP_GATT_PERM_READ_ENC_MITM);
+#endif
+  txChr->addDescriptor(new BLE2902());
+  txChr->setValue("C3");
+  rx->setCallbacks(new RxCb());
+  svc->start();
+
+  BLEAdvertising *adv = BLEDevice::getAdvertising();
+  adv->addServiceUUID(SVC_UUID_STR);
+  adv->setScanResponse(true);
+  BLEDevice::startAdvertising();
+}
+#endif
+
 void handleBleEvent(const Ev &e) {
   if (e.kind == 1) {
-    int u = newUser(1);
-    if (u < 0) { bleServer.disconnect(e.conn); return; }
-    users[u].conn = e.conn;
-    users[u].mtu = e.mtu;
-    users[u].authed = true;   // Bluetooth link is passkey-paired
+    int u = bleUser(e.conn);
+    if (u >= 0) { users[u].refs++; }
+    else {
+      u = newUser(1);
+      if (u < 0) { bleDisconnect(e.conn); return; }
+      users[u].conn = e.conn;
+      users[u].mtu = e.mtu;
+      users[u].refs = 1;
+      users[u].authed = true;   // Bluetooth link is passkey-paired
+    }
     if (cfg.bleLr) { phyConn = e.conn; phyAt = millis(); }
-    if (countKind(1) < MAX_BLE) BLE.startAdvertising();   // let more phones join
+    if (bleRefs() < MAX_BLE) bleStartAdv();   // let more phones join
   } else if (e.kind == 2) {
     int u = bleUser(e.conn);
-    if (u >= 0) users[u] = User();
+    if (u >= 0 && --users[u].refs <= 0) users[u] = User();
+    bleStartAdv();
   } else if (e.kind == 3) {
     int u = bleUser(e.conn);
     if (u >= 0) users[u].mtu = e.mtu;
@@ -1104,7 +1250,7 @@ void loop() {
 
   // ask the newest Bluetooth phone for Long Range (Coded PHY) after pairing settles
   if (phyConn != 0xFFFF && millis() - phyAt > 2500) {
-    bleServer.setPhy(phyConn, BLEPhy::PHY_Coded, BLEPhy::PHY_Coded);
+    bleRequestPhy(phyConn, 3);
     phyConn = 0xFFFF;
   }
 
