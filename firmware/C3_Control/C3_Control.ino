@@ -169,7 +169,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.2"
+#define FW_VERSION "3.3"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -1150,17 +1150,25 @@ void linkTask() {
 // ======================================================================
 //  Wi-Fi
 // ======================================================================
+bool wifiStarted = false, espNowStarted = false;
+
 void startWifi() {
+  // tear down only what is really running (some cores crash on esp_now_deinit before init)
   radarStop();
-  esp_now_deinit();
-  for (auto &c : tcpCli) if (c) c.stop();
-  udp.stop();
-  WiFi.softAPdisconnect(true);
-  WiFi.disconnect();
-  WiFi.mode(WIFI_OFF);
+  if (espNowStarted) { esp_now_deinit(); espNowStarted = false; }
+  if (wifiStarted) {
+    for (auto &c : tcpCli) if (c) c.stop();
+    udp.stop();
+    tcpSrv.end();
+    WiFi.softAPdisconnect(true);
+    WiFi.disconnect();
+    WiFi.mode(WIFI_OFF);
+    wifiStarted = false;
+    delay(100);
+  }
   nearTarget = 0;
-  delay(100);
   if (!cfg.wifiOn) return;
+  Serial.println("[boot] starting Wi-Fi");
 
   WiFi.mode(WIFI_AP_STA);
   WiFi.setAutoReconnect(false);
@@ -1174,7 +1182,9 @@ void startWifi() {
   esp_wifi_set_protocol(WIFI_IF_STA, p);
   WiFi.setTxPower((wifi_power_t)(int)(cfg.wtx * 4));
 
+  wifiStarted = true;
   if (esp_now_init() == ESP_OK) {
+    espNowStarted = true;
     esp_now_register_recv_cb(onEspNowRecv);
     esp_now_peer_info_t peer = {};
     memcpy(peer.peer_addr, BCAST, 6);
@@ -1184,7 +1194,6 @@ void startWifi() {
     esp_now_add_peer(&peer);
   }
   udp.begin(LINK_PORT);
-  tcpSrv.end();
   tcpSrv.begin();
   tcpSrv.setNoDelay(true);
 }
@@ -1532,7 +1541,9 @@ void setup() {
   pktQueue = xQueueCreate(24, sizeof(Pkt));
   csiQueue = xQueueCreate(16, sizeof(CsiItem));
   for (int i = 0; i < MAX_TCP; i++) tcpUser[i] = -1;
+  Serial.println("\n[boot] C3 Control " FW_VERSION);
   loadSettings();
+  Serial.printf("[boot] settings ok, board %s\n", hexId(cfg.id).c_str());
 
   // High Wi-Fi power can brown out some SuperMini boards: fall back if that happened
   if (esp_reset_reason() == ESP_RST_BROWNOUT && cfg.wtx > 8.5) {
@@ -1542,7 +1553,9 @@ void setup() {
   }
 
   startWifi();
+  Serial.println("[boot] Wi-Fi ok");
   startBle();
+  Serial.println("[boot] Bluetooth ok");
   web.on("/", webHome);
   web.begin();
   Serial.printf("Board %s (%s)  hotspot %s  app port %d  BLE %s passkey %06lu\n", hexId(cfg.id).c_str(),
