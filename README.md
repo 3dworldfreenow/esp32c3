@@ -11,7 +11,7 @@ Phone A --(Bluetooth or Wi-Fi)--> ESP #1 --(Wi-Fi near / ESP-NOW far)--> ESP #2 
 **Releases → `latest`** (built automatically by GitHub Actions on every push):
 
 - `C3Control.apk` – Android app (Android 8.0+)
-- `C3_Control-firmware.bin` – firmware image with **ID 1** (flash at `0x0`; change the ID later from the app)
+- `C3_Control-firmware.bin` – firmware image for every board (flash at `0x0`)
 
 ## Folders
 
@@ -23,63 +23,66 @@ Phone A --(Bluetooth or Wi-Fi)--> ESP #1 --(Wi-Fi near / ESP-NOW far)--> ESP #2 
 
 ## Firmware – Arduino IDE
 
-1. Set a different `DEVICE_ID` at the top of `C3_Control.ino` for each board (1, 2, 3 …).
-2. Boards Manager: **esp32 by Espressif 4.0.0 or newer**
-3. Board: **MakerGO ESP32 C3 SuperMini**, USB CDC On Boot: **Enabled**,
-   Partition Scheme: **Huge APP (3MB No OTA/1MB SPIFFS)**
+The **same firmware goes on every board** – each board takes its ID from its chip MAC (e.g. `2C41`).
+
+- Boards Manager: **esp32 by Espressif 4.0.0 or newer**
+- Board: **MakerGO ESP32 C3 SuperMini**, USB CDC On Boot: **Enabled**,
+  Partition Scheme: **Huge APP (3MB No OTA/1MB SPIFFS)**
 
 If upload fails: hold **BOOT**, tap **RST**, release BOOT, upload again.
 
-Each board then has:
+### Defaults (maximum range)
 
-| | Board #1 | Board #2 |
-|---|---|---|
-| Bluetooth name | `C3-1` | `C3-2` |
-| Hotspot | `C3-1` / `12345678` | `C3-2` / `12345678` |
-| Web page / app Wi-Fi | http://192.168.11.1 | http://192.168.12.1 |
+| Setting | Default |
+|---|---|
+| Wi-Fi TX power | 20 dBm (drops to 8.5 dBm by itself after a brown-out reset) |
+| Wi-Fi mode | 802.11b (longest range) |
+| Bluetooth TX power | +9 dBm, Long Range (Coded PHY) requested after connecting |
+| Bluetooth passkey | 8989 |
+| Hotspot | `C3-<ID>` / `12345678`, channel 6, up to 10 phones |
+| Network key | `c3-net-change-me` – **change it in the app** (Settings → Set on ALL boards) |
+| Web page | off (turn on in the app) |
 
-## How the links work
+## How it works
 
-- **Phone ↔ its board**: Bluetooth (long range, passkey) or Wi-Fi (join the board's hotspot – faster).
-  The app uses Wi-Fi automatically when the phone is on a board's hotspot, otherwise Bluetooth.
-- **Board ↔ board**:
-  - **ESP-NOW** (far): always on, every board says hello every 2 s.
-  - **Wi-Fi (near)**: when another board is stronger than −65 dBm, the board with the higher ID joins the
-    lower ID's hotspot; it drops back to ESP-NOW below −80 dBm.
-  - All boards must use the **same channel and hotspot password**.
-- **Auto-switch**: with "Auto-switch to nearest ESP32" on, the app moves its Bluetooth link to a board that is
-  10 dB stronger than the current one.
+- **Private network**: every board-to-board packet is encrypted (ChaCha20) and signed (SipHash) with the
+  network key. Packets from boards with another key are dropped and shown as *Rejected* in the app.
+- **Phones ↔ board**: Bluetooth (passkey pairing, up to 4 phones) or Wi-Fi on the board's hotspot
+  (app logs in with the network key, up to 6 apps / 10 phones).
+- **Board ↔ board**: ESP-NOW (far) or Wi-Fi (near, below −65 dBm the higher ID joins the lower ID's hotspot).
+  Messages are **relayed up to 3 hops**, so a chain of boards reaches further.
+- **Remote control**: from any phone you can read or change another board's settings
+  (needs that board's passkey). Settings that could cut a board off (Wi-Fi off, channel, hotspot, ID)
+  only work on the board itself.
+- **App tabs**: Chat (route + delivery time on every message), Boards (live dashboard + remote control),
+  Packets (live monitor of every packet), Settings.
 
-The app's **Log** shows each message's route, e.g.
-
-```
--> msg 5: phone -> board #1 -> ESP-NOW (far) -> #2 ... waiting
-OK msg 5 delivered to #2 in 38 ms (ESP-NOW (far), -71 dBm)
-<- msg 3 from #2: board #2 -> Wi-Fi (near), -48 dBm -> board #1 -> phone by Bluetooth
-```
+All boards must use the **same channel and network key**.
 
 ## Notes
 
-- **Long Range Bluetooth** needs a phone with *LE Coded PHY* (the app shows YES/NO).
+- **Long Range Bluetooth** needs a phone with *LE Coded PHY* (Settings tab shows YES/NO).
 - Android apps cannot change the phone's own Bluetooth transmit power; the app changes the link settings.
 - After changing the passkey or **Unpair all**, forget the board in phone Bluetooth settings and connect again.
-- India allows max 4 W (36 dBm) EIRP on 2.4 GHz – keep TX power low with high-gain antennas.
+- India allows max 4 W (36 dBm) EIRP on 2.4 GHz – 20 dBm + a 16 dBi Yagi is already at that limit.
 
 ## Commands (Bluetooth write or TCP line on port 8989)
 
 ```
-GET                       status (JSON)
-MSG <id> <text>           chat to board <id>, 0 = all
-SET wifi 0|1  wtx 2..20  wmode 0|1|2  ch 1..13  ssid <name>  pass <8+ or ->
-SET btx -12..9  name <name>  key 0..999999  phy 1|2|3  id 1..200
+AUTH <netkey>                Wi-Fi only, first line
+NAME <your name>             MON 0|1   (packet monitor)
+GET                          status of this board
+MSG <id|0> <text>            chat (0 = everyone)
+RCMD <id> <passkey> <cmd>    GET / SET key value / RESTART on another board
+SET wifi wtx wmode ch ssid pass btx blelr name nick key netkey id web  <value>
 SCAN   UNPAIR   RESTART
 ```
-
-Replies are JSON lines: `st` status, `chat`, `sent`, `ack`, `link`, `scan`, `msg`, `err`.
 
 ## Next steps
 
 1. ~~Device ID, board-to-board link, text chat, auto-switch~~ (done)
-2. Image sending
-3. Push-to-talk voice
-4. Experimental low-res video (near Wi-Fi link only)
+2. ~~Private network, multi-user, relaying, remote dashboard, packet monitor~~ (done)
+3. Sensors and outputs
+4. Image sending
+5. Push-to-talk voice
+6. Experimental low-res video (near Wi-Fi link only)

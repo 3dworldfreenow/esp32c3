@@ -1,26 +1,27 @@
 /*
- * C3 Control v2 - ESP32-C3 SuperMini firmware
- * --------------------------------------------
- * Phone  <-- Bluetooth (passkey 8989) or Wi-Fi TCP -->  this ESP32
- * ESP32  <-- Wi-Fi (near) or ESP-NOW (far) -->           other ESP32s
+ * C3 Control v3 - private peer-to-peer network for ESP32-C3 SuperMini boards
+ * ---------------------------------------------------------------------------
+ *  Phones  <-- Bluetooth (passkey) / Wi-Fi TCP (network key) -->  board
+ *  Board   <-- ESP-NOW (far) / Wi-Fi UDP (near), relayed up to 3 hops -->  other boards
  *
- * Every board needs its own DEVICE_ID (1..200). Set it below before upload,
- * or later from the app (SET id N, then RESTART).
+ *  - Board ID comes from the chip's MAC (e.g. 2C41) - same firmware for every board
+ *  - All board-to-board packets are encrypted (ChaCha20) and signed (SipHash)
+ *    with the NETWORK KEY. Boards with another key are ignored.
+ *  - Up to 4 Bluetooth phones + 6 Wi-Fi app connections per board
+ *  - Remote status / settings of other boards (needs that board's passkey)
+ *  - Packet monitor for the app
  *
- * Arduino IDE:
- *   Board package : esp32 by Espressif, version 4.0 or newer
- *   Board         : MakerGO ESP32 C3 SuperMini
- *   USB CDC On Boot: Enabled
- *   Partition     : Huge APP (3MB No OTA/1MB SPIFFS)
+ * Arduino IDE: esp32 core 4.0+, board "MakerGO ESP32 C3 SuperMini",
+ *              USB CDC On Boot: Enabled, Partition: Huge APP
  *
- * All boards that should talk must use the same Wi-Fi channel and hotspot password.
- *
- * Commands (Bluetooth write, or a line over TCP port 8989). Replies are JSON lines.
- *   GET                 -> status
- *   MSG <id> <text>     -> send chat text to board <id> (0 = all boards)
- *   SET <key> <value>   -> wifi 0|1, wtx 2..20, wmode 0|1|2, ch 1..13, ssid, pass,
- *                          btx -12..9, name, key 0..999999, phy 1|2|3, id 1..200
- *   SCAN | UNPAIR | RESTART
+ * Phone commands (Bluetooth write or TCP line on port 8989), replies are JSON lines:
+ *   AUTH <netkey>                  (Wi-Fi only, first line)
+ *   NAME <your name>               MON 0|1 (packet monitor)
+ *   GET                            status of this board
+ *   MSG <id|0> <text>              chat (0 = everyone)
+ *   RCMD <id> <passkey> <command>  run GET / SET k v / RESTART on another board
+ *   SET <key> <value>              wifi wtx wmode ch ssid pass btx blelr name nick key netkey id web
+ *   SCAN  UNPAIR  RESTART
  */
 
 #include <WiFi.h>
@@ -29,17 +30,20 @@
 #include <esp_wifi.h>
 #include <esp_now.h>
 #include <BLE.h>
+#include "c3crypto.h"
 
-// ===== Change this for each board before uploading =====
-#define DEVICE_ID 1
-// ========================================================
-
-#define FW_VERSION "2.0"
-#define LINK_PORT 4210      // UDP between boards (near Wi-Fi link)
-#define APP_PORT 8989       // TCP for the phone app over Wi-Fi
-#define NEAR_RSSI -65       // join the other board's Wi-Fi when stronger than this
-#define FAR_RSSI -80        // leave it again when weaker than this
-#define PEER_TIMEOUT 6000   // ms without hello -> peer link lost
+#define FW_VERSION "3.0"
+#define LINK_PORT 4210
+#define APP_PORT 8989
+#define NEAR_RSSI -65
+#define FAR_RSSI -80
+#define NEIGH_TIMEOUT 6000
+#define PEER_TIMEOUT 45000
+#define MAX_TTL 3
+#define MAX_BLE 4
+#define MAX_TCP 6
+#define MAX_USERS 10
+#define DEFAULT_NETKEY "c3-net-change-me"
 
 static const BLEUUID SVC_UUID("c3c30001-8989-4c3c-a000-00000000c3c3");
 static const BLEUUID RX_UUID("c3c30002-8989-4c3c-a000-00000000c3c3");
@@ -49,65 +53,96 @@ static const uint8_t BCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 Preferences prefs;
 WebServer web(80);
 WiFiServer tcpSrv(APP_PORT);
-WiFiClient tcpCli;
 WiFiUDP udp;
-String tcpLine;
+c3::Keys keys;
 
-// ---------- settings ----------
+// ---------------- settings ----------------
 struct Settings {
-  int id;
+  uint16_t id;
+  String nick;
   bool wifiOn;
   float wtx;
   int wmode;
   int ch;
-  String ssid;
-  String pass;
+  String ssid, pass;
   int btx;
+  bool bleLr;
   String name;
   uint32_t key;
+  String netkey;
+  bool web;
 } cfg;
+bool brownoutFallback = false;
 
-// ---------- peers (other boards) ----------
-struct Peer {
-  int id = 0;
-  uint32_t lastSeen = 0;   // any hello
-  int rssi = 0;            // ESP-NOW signal
-  String ssid;
-  IPAddress ip;
-  uint32_t udpSeen = 0;    // hello over Wi-Fi link
-  String via = "lost";     // last reported link type
+// ---------------- users (phones) ----------------
+struct User {
+  uint8_t kind = 0;      // 0 free, 1 Bluetooth, 2 Wi-Fi
+  uint16_t conn = 0;     // Bluetooth connection handle
+  int tcp = -1;          // Wi-Fi client slot
+  uint16_t mtu = 23;
+  bool authed = false;
+  bool mon = false;
+  String name;
 };
-#define MAX_PEERS 8
+User users[MAX_USERS];
+WiFiClient tcpCli[MAX_TCP];
+String tcpBuf[MAX_TCP];
+int tcpUser[MAX_TCP];
+
+// ---------------- other boards ----------------
+struct Peer {
+  uint16_t id = 0;
+  String nick, ssid;
+  uint32_t lastSeen = 0, neighSeen = 0, udpSeen = 0;
+  int rssi = 0, hops = 0, users = 0;
+  IPAddress ip;
+  String via = "lost";
+};
+#define MAX_PEERS 16
 Peer peers[MAX_PEERS];
 
-// ---------- messages ----------
+// ---------------- frames ----------------
+struct Frame {
+  char type;          // H hello, P presence, M chat, A ack, C command, R reply
+  uint16_t src, dst;
+  uint16_t mid;
+  uint8_t ttl;
+  String path;        // "2C41>1A07"
+  String body;
+};
 uint16_t msgCounter = 0;
-struct Pending { uint16_t mid; int dst; uint32_t t; };
-Pending pending[8];
+uint32_t nonceCounter = 0;
+struct Pending { uint16_t mid = 0; int user = -1; uint32_t t = 0; };
+Pending pending[12];
 int pendingPos = 0;
-uint32_t seenMsg[16];
+uint32_t seenKeys[32];
 int seenPos = 0;
+uint32_t relayed = 0, rejected = 0;
 
-int nearTarget = 0;          // board whose Wi-Fi we joined (or try to)
-uint32_t nearAttempt = 0;
-uint32_t lastHello = 0;
+int nearTarget = 0;
+uint32_t nearAttempt = 0, lastHello = 0, lastPresence = 0;
+String deferredNetkey;
+uint32_t deferredAt = 0;
+bool deferredRestart = false;
 
-// ---------- radio packets from callbacks ----------
-struct Pkt { char d[251]; int16_t len; int8_t rssi; };
+// ---------------- queues from radio/BLE tasks ----------------
+struct Pkt { uint8_t d[250]; int16_t len; int8_t rssi; uint8_t mac[6]; };
 QueueHandle_t pktQueue;
+struct Ev { uint8_t kind; uint16_t conn; uint16_t mtu; char text[220]; };   // 0 write 1 conn 2 disc 3 mtu
+QueueHandle_t evQueue;
 
-// ---------- BLE ----------
 BLEServer bleServer;
 BLECharacteristic txChr;
 BLESecurity bleSec;
-volatile uint16_t connHandle = 0xFFFF;
-volatile uint16_t connMtu = 23;
-QueueHandle_t cmdQueue;
-struct Cmd { char text[200]; };
+uint16_t phyConn = 0xFFFF;
+uint32_t phyAt = 0;
 
 // ======================================================================
-//  Helpers
+//  Small helpers
 // ======================================================================
+String hexId(uint16_t id) { char b[6]; snprintf(b, sizeof(b), "%04X", id); return String(b); }
+uint16_t parseId(const String &s) { return (uint16_t)strtol(s.c_str(), nullptr, 16); }
+
 String jsonEsc(const String &s) {
   String o;
   for (unsigned i = 0; i < s.length(); i++) {
@@ -119,19 +154,16 @@ String jsonEsc(const String &s) {
   return o;
 }
 
-String htmlEsc(const String &s) {
-  String o;
-  for (unsigned i = 0; i < s.length(); i++) {
-    char c = s[i];
-    if (c == '<') o += "&lt;";
-    else if (c == '>') o += "&gt;";
-    else if (c == '&') o += "&amp;";
-    else o += c;
-  }
-  return o;
+String q(const String &s) { return "\"" + jsonEsc(s) + "\""; }
+
+String clean(String s, unsigned maxLen) {   // no '|' or newlines in names
+  s.replace("|", "/");
+  s.replace("\n", " ");
+  s.trim();
+  if (s.length() > maxLen) s = s.substring(0, maxLen);
+  return s;
 }
 
-// split "a|b|c|rest" into at most n parts (last part keeps any '|')
 int splitBar(const String &s, String *out, int n) {
   int cnt = 0, start = 0;
   while (cnt < n - 1) {
@@ -144,58 +176,109 @@ int splitBar(const String &s, String *out, int n) {
   return cnt;
 }
 
-IPAddress apIP() { return IPAddress(192, 168, 10 + (cfg.id % 200), 1); }
+IPAddress apIP() { return IPAddress(192, 168, 10 + (cfg.id % 230), 1); }
+
+uint16_t macId() {
+  uint64_t m = ESP.getEfuseMac();   // byte 0 = first MAC byte
+  uint16_t id = ((m >> 32) & 0xFF) << 8 | ((m >> 40) & 0xFF);
+  return id ? id : 1;
+}
 
 void loadSettings() {
   prefs.begin("c3", false);
-  cfg.id     = prefs.getInt("id", DEVICE_ID);
+  cfg.id     = prefs.getUShort("id", macId());
+  cfg.nick   = prefs.getString("nick", "");
   cfg.wifiOn = prefs.getBool("wifi", true);
-  cfg.wtx    = prefs.getFloat("wtx", 8.5);
-  cfg.wmode  = prefs.getInt("wmode", 2);
+  cfg.wtx    = prefs.getFloat("wtx", 20.0);     // max range by default
+  cfg.wmode  = prefs.getInt("wmode", 0);        // 802.11b = longest range
   cfg.ch     = prefs.getInt("ch", 6);
   cfg.ssid   = prefs.getString("ssid", "");
   cfg.pass   = prefs.getString("pass", "12345678");
-  cfg.btx    = prefs.getInt("btx", 9);
+  cfg.btx    = prefs.getInt("btx", 9);          // BLE max
+  cfg.bleLr  = prefs.getBool("blelr", true);    // ask for Coded PHY (Long Range)
   cfg.name   = prefs.getString("name", "");
   cfg.key    = prefs.getUInt("key", 8989);
-  if (cfg.ssid.length() == 0) cfg.ssid = "C3-" + String(cfg.id);
-  if (cfg.name.length() == 0) cfg.name = "C3-" + String(cfg.id);
+  cfg.netkey = prefs.getString("netkey", DEFAULT_NETKEY);
+  cfg.web    = prefs.getBool("web", false);
+  if (!cfg.ssid.length()) cfg.ssid = "C3-" + hexId(cfg.id);
+  if (!cfg.name.length()) cfg.name = "C3-" + hexId(cfg.id);
+  if (!cfg.nick.length()) cfg.nick = hexId(cfg.id);
+  c3::deriveKeys(cfg.netkey.c_str(), keys);
 }
 
 // ======================================================================
-//  Output to the phone (Bluetooth + Wi-Fi TCP)
+//  Output to phones
 // ======================================================================
-void bleSend(const String &msg) {
-  if (connHandle == 0xFFFF) return;
-  size_t chunk = connMtu > 23 ? connMtu - 3 : 20;
-  if (chunk > 240) chunk = 240;
-  const uint8_t *p = (const uint8_t *)msg.c_str();
-  size_t left = msg.length();
-  while (left) {
-    size_t n = left < chunk ? left : chunk;
-    txChr.notify(p, n);
-    p += n;
-    left -= n;
-    delay(8);
+void sendUser(int u, const String &msg) {
+  if (u < 0 || u >= MAX_USERS) return;
+  User &x = users[u];
+  if (x.kind == 1) {
+    size_t chunk = x.mtu > 23 ? x.mtu - 3 : 20;
+    if (chunk > 240) chunk = 240;
+    const uint8_t *p = (const uint8_t *)msg.c_str();
+    size_t left = msg.length();
+    while (left) {
+      size_t n = left < chunk ? left : chunk;
+      txChr.notify(x.conn, p, n);
+      p += n;
+      left -= n;
+      delay(6);
+    }
+  } else if (x.kind == 2 && x.tcp >= 0 && tcpCli[x.tcp].connected()) {
+    tcpCli[x.tcp].print(msg);
   }
 }
 
-void out(const String &msg) {
-  bleSend(msg);
-  if (tcpCli && tcpCli.connected()) tcpCli.print(msg);
+void toAll(const String &msg, int except = -1) {
+  for (int u = 0; u < MAX_USERS; u++)
+    if (users[u].kind && users[u].authed && u != except) sendUser(u, msg);
 }
 
-String errJson(const String &e) { return "{\"t\":\"err\",\"msg\":\"" + jsonEsc(e) + "\"}\n"; }
+bool anyMon() {
+  for (auto &x : users) if (x.kind && x.authed && x.mon) return true;
+  return false;
+}
+
+void toMon(const String &msg) {
+  for (int u = 0; u < MAX_USERS; u++)
+    if (users[u].kind && users[u].authed && users[u].mon) sendUser(u, msg);
+}
+
+String err(const String &e) { return "{\"t\":\"err\",\"msg\":" + q(e) + "}\n"; }
+String info(const String &e) { return "{\"t\":\"msg\",\"msg\":" + q(e) + "}\n"; }
+
+int newUser(uint8_t kind) {
+  for (int u = 0; u < MAX_USERS; u++) {
+    if (!users[u].kind) {
+      users[u] = User();
+      users[u].kind = kind;
+      users[u].name = "phone" + String(u + 1);
+      return u;
+    }
+  }
+  return -1;
+}
+
+int bleUser(uint16_t conn) {
+  for (int u = 0; u < MAX_USERS; u++) if (users[u].kind == 1 && users[u].conn == conn) return u;
+  return -1;
+}
+
+int countKind(uint8_t k) {
+  int n = 0;
+  for (auto &x : users) if (x.kind == k) n++;
+  return n;
+}
 
 // ======================================================================
 //  Peers
 // ======================================================================
-Peer *findPeer(int id, bool create) {
+Peer *findPeer(uint16_t id, bool create) {
   for (auto &p : peers) if (p.id == id) return &p;
   if (!create) return nullptr;
   Peer *oldest = &peers[0];
   for (auto &p : peers) {
-    if (p.id == 0) { p = Peer(); p.id = id; return &p; }
+    if (!p.id) { p = Peer(); p.id = id; return &p; }
     if (p.lastSeen < oldest->lastSeen) oldest = &p;
   }
   *oldest = Peer();
@@ -203,17 +286,19 @@ Peer *findPeer(int id, bool create) {
   return oldest;
 }
 
-bool wifiLinkUp(const Peer &p) { return p.udpSeen && millis() - p.udpSeen < PEER_TIMEOUT && p.ip != IPAddress(); }
+bool wifiLinkUp(const Peer &p) { return p.udpSeen && millis() - p.udpSeen < NEIGH_TIMEOUT && p.ip != IPAddress(); }
+bool isNeighbor(const Peer &p) { return p.neighSeen && millis() - p.neighSeen < NEIGH_TIMEOUT; }
 
 String peerVia(const Peer &p) {
   if (wifiLinkUp(p)) return "wifi";
-  if (p.lastSeen && millis() - p.lastSeen < PEER_TIMEOUT) return "espnow";
+  if (isNeighbor(p)) return "espnow";
+  if (p.lastSeen && millis() - p.lastSeen < PEER_TIMEOUT) return "relay";
   return "lost";
 }
 
 int peerRssi(const Peer &p) {
   if (wifiLinkUp(p) && nearTarget == p.id && WiFi.isConnected()) return WiFi.RSSI();
-  return p.rssi;
+  return isNeighbor(p) ? p.rssi : 0;
 }
 
 String peersJson() {
@@ -223,127 +308,412 @@ String peersJson() {
     if (!p.id) continue;
     if (!first) j += ",";
     first = false;
-    j += "{\"id\":" + String(p.id) + ",\"via\":\"" + peerVia(p) + "\",\"rssi\":" + String(peerRssi(p)) +
-         ",\"age\":" + String((millis() - p.lastSeen) / 1000) + "}";
+    j += "{\"id\":" + q(hexId(p.id)) + ",\"nick\":" + q(p.nick) + ",\"via\":\"" + peerVia(p) + "\",\"rssi\":" +
+         String(peerRssi(p)) + ",\"h\":" + String(p.hops) + ",\"u\":" + String(p.users) + ",\"age\":" +
+         String((millis() - p.lastSeen) / 1000) + "}";
   }
   return j + "]";
 }
 
-// Send a raw link packet to a board. Returns the path used.
-String sendPeer(int dst, const String &payload) {
-  if (!cfg.wifiOn) return "off";
-  if (dst != 0) {
-    Peer *p = findPeer(dst, false);
-    if (p && wifiLinkUp(*p)) {
-      udp.beginPacket(p->ip, LINK_PORT);
-      udp.print(payload);
-      if (udp.endPacket()) return "wifi";
-    }
-  }
-  int len = payload.length();
-  if (len > 250) len = 250;
-  esp_now_send(BCAST, (const uint8_t *)payload.c_str(), len);
-  return "espnow";
+// ======================================================================
+//  Radio: build, encrypt, send
+// ======================================================================
+String plainOf(const Frame &f) {
+  return String(f.type) + "|" + hexId(f.src) + "|" + hexId(f.dst) + "|" + String(f.mid) + "|" + String(f.ttl) +
+         "|" + f.path + "|" + f.body;
 }
 
-// ======================================================================
-//  Incoming link packets
-// ======================================================================
-bool alreadySeen(int src, uint16_t mid) {
-  uint32_t key = ((uint32_t)src << 16) | mid;
-  for (uint32_t k : seenMsg) if (k == key) return true;
-  seenMsg[seenPos] = key;
-  seenPos = (seenPos + 1) % 16;
+bool parseFrame(const String &s, Frame &f) {
+  String p[7];
+  if (splitBar(s, p, 7) != 7 || p[0].length() != 1) return false;
+  f.type = p[0][0];
+  f.src = parseId(p[1]);
+  f.dst = parseId(p[2]);
+  f.mid = p[3].toInt();
+  f.ttl = p[4].toInt();
+  f.path = p[5];
+  f.body = p[6];
+  return f.src != 0;
+}
+
+bool markSeen(uint16_t src, uint16_t mid) {   // true if already seen
+  uint32_t k = ((uint32_t)src << 16) | mid;
+  for (uint32_t s : seenKeys) if (s == k) return true;
+  seenKeys[seenPos] = k;
+  seenPos = (seenPos + 1) % 32;
   return false;
 }
 
-void processPkt(const String &s, const char *via, int rssi, IPAddress from) {
-  String f[5];
-  int n = splitBar(s, f, 5);
-  if (n < 2) return;
-  int src = f[1].toInt();
-  if (src <= 0 || src == cfg.id) return;
-  Peer *p = findPeer(src, true);
-  p->lastSeen = millis();
-  bool isWifi = strcmp(via, "wifi") == 0;
-  if (isWifi) { p->ip = from; p->udpSeen = millis(); }
-  else p->rssi = rssi;
-  if (isWifi && nearTarget == src && WiFi.isConnected()) rssi = WiFi.RSSI();
+String monJson(const char *dir, const Frame &f, const String &via, int rssi, int len) {
+  String b = f.body.length() > 70 ? f.body.substring(0, 70) + "..." : f.body;
+  return "{\"t\":\"pkt\",\"d\":\"" + String(dir) + "\",\"k\":\"" + String(f.type) + "\",\"s\":" + q(hexId(f.src)) +
+         ",\"to\":" + q(hexId(f.dst)) + ",\"via\":\"" + via + "\",\"r\":" + String(rssi) + ",\"n\":" + String(len) +
+         ",\"ttl\":" + String(f.ttl) + ",\"p\":" + q(f.path) + ",\"b\":" + q(b) + "}\n";
+}
 
-  if (f[0] == "H") {                       // H|src|ssid
-    if (n >= 3) p->ssid = f[2];
-  } else if (f[0] == "M" && n == 5) {      // M|src|dst|mid|text
-    int dst = f[2].toInt();
-    uint16_t mid = f[3].toInt();
-    if (dst != 0 && dst != cfg.id) return;
-    if (alreadySeen(src, mid)) return;
-    out("{\"t\":\"chat\",\"from\":" + String(src) + ",\"to\":" + String(dst) + ",\"mid\":" + String(mid) +
-        ",\"text\":\"" + jsonEsc(f[4]) + "\",\"via\":\"" + via + "\",\"rssi\":" + String(rssi) + "}\n");
-    String ackVia = sendPeer(src, "A|" + String(cfg.id) + "|" + String(src) + "|" + String(mid));
-    (void)ackVia;
-  } else if (f[0] == "A" && n >= 4) {      // A|src|dst|mid
-    if (f[2].toInt() != cfg.id) return;
-    uint16_t mid = f[3].toInt();
-    long ms = -1;
-    for (auto &q : pending) if (q.mid == mid && q.t) { ms = millis() - q.t; q.t = 0; }
-    out("{\"t\":\"ack\",\"mid\":" + String(mid) + ",\"from\":" + String(src) + ",\"via\":\"" + via +
-        "\",\"rssi\":" + String(rssi) + ",\"ms\":" + String(ms) + "}\n");
+// Send a frame; uses the near Wi-Fi link when dst is a direct Wi-Fi neighbour.
+String radioSend(const Frame &f) {
+  if (!cfg.wifiOn) return "off";
+  String plain = plainOf(f);
+  if (plain.length() > 227) plain = plain.substring(0, 227);
+  uint8_t nonce[12], out[250];
+  uint32_t r1 = esp_random(), r2 = esp_random(), c = ++nonceCounter;
+  memcpy(nonce, &r1, 4); memcpy(nonce + 4, &r2, 4); memcpy(nonce + 8, &c, 4);
+  size_t n = c3::seal(keys, nonce, (const uint8_t *)plain.c_str(), plain.length(), out, sizeof(out));
+  if (!n) return "too big";
+
+  String via = "espnow";
+  Peer *p = f.dst ? findPeer(f.dst, false) : nullptr;
+  if (p && wifiLinkUp(*p)) {
+    udp.beginPacket(p->ip, LINK_PORT);
+    udp.write(out, n);
+    if (udp.endPacket()) via = "wifi";
+    else esp_now_send(BCAST, out, n);
+  } else {
+    esp_now_send(BCAST, out, n);
+  }
+  if (f.type != 'H' && anyMon()) toMon(monJson(f.src == cfg.id ? "tx" : "fwd", f, via, 0, n));
+  return via;
+}
+
+uint16_t sendNew(char type, uint16_t dst, const String &body, String *viaOut = nullptr) {
+  Frame f;
+  f.type = type; f.src = cfg.id; f.dst = dst; f.mid = ++msgCounter; f.ttl = MAX_TTL;
+  f.path = hexId(cfg.id); f.body = body;
+  markSeen(cfg.id, f.mid);
+  String v = radioSend(f);
+  if (viaOut) *viaOut = v;
+  return f.mid;
+}
+
+void addPending(uint16_t mid, int user) {
+  pending[pendingPos].mid = mid;
+  pending[pendingPos].user = user;
+  pending[pendingPos].t = millis();
+  pendingPos = (pendingPos + 1) % 12;
+}
+
+Pending *findPending(uint16_t mid) {
+  for (auto &p : pending) if (p.t && p.mid == mid) return &p;
+  return nullptr;
+}
+
+// ======================================================================
+//  Status JSON
+// ======================================================================
+String usersJson() {
+  String j = "[";
+  bool first = true;
+  for (auto &x : users) {
+    if (!x.kind) continue;
+    if (!first) j += ",";
+    first = false;
+    j += "{\"n\":" + q(x.name) + ",\"k\":\"" + String(x.kind == 1 ? "ble" : "wifi") + "\"}";
+  }
+  return j + "]";
+}
+
+String apClientsJson() {
+  String j = "[";
+  if (cfg.wifiOn) {
+    wifi_sta_list_t list;
+    memset(&list, 0, sizeof(list));
+    if (esp_wifi_ap_get_sta_list(&list) == ESP_OK) {
+      for (int i = 0; i < list.num; i++) { if (i) j += ","; j += String(list.sta[i].rssi); }
+    }
+  }
+  return j + "]";
+}
+
+String compactStatus() {
+  return "{\"id\":" + q(hexId(cfg.id)) + ",\"nick\":" + q(cfg.nick) + ",\"wifi\":" + String(cfg.wifiOn ? 1 : 0) +
+         ",\"ch\":" + String(cfg.ch) + ",\"wtx\":" + String(cfg.wifiOn ? WiFi.getTxPower() / 4.0 : cfg.wtx, 1) +
+         ",\"wm\":" + String(cfg.wmode) + ",\"btx\":" + String(BLE.getPower()) + ",\"u\":" +
+         String(countKind(1) + countKind(2)) + ",\"temp\":" + String(temperatureRead(), 1) + ",\"heap\":" +
+         String(ESP.getFreeHeap() / 1024) + ",\"up\":" + String(millis() / 1000) + ",\"fw\":\"" FW_VERSION "\"" +
+         ",\"bo\":" + String(brownoutFallback ? 1 : 0) + "}";
+}
+
+String statusJson(int u) {
+  String j = "{\"t\":\"st\",\"fw\":\"" FW_VERSION "\"";
+  j += ",\"id\":" + q(hexId(cfg.id)) + ",\"nick\":" + q(cfg.nick);
+  j += ",\"me\":" + q(u >= 0 ? users[u].name : String(""));
+  j += ",\"wifi\":" + String(cfg.wifiOn ? 1 : 0);
+  j += ",\"ssid\":" + q(cfg.ssid) + ",\"ip\":" + q(apIP().toString());
+  j += ",\"open\":" + String(cfg.pass.length() >= 8 ? 0 : 1);
+  j += ",\"ch\":" + String(cfg.ch);
+  j += ",\"wtx\":" + String(cfg.wifiOn ? WiFi.getTxPower() / 4.0 : cfg.wtx, 2);
+  j += ",\"wmode\":" + String(cfg.wmode);
+  j += ",\"cl\":" + apClientsJson();
+  j += ",\"near\":" + q(WiFi.isConnected() && nearTarget ? hexId(nearTarget) : String(""));
+  j += ",\"btx\":" + String(BLE.getPower());
+  j += ",\"blelr\":" + String(cfg.bleLr ? 1 : 0);
+  j += ",\"name\":" + q(cfg.name);
+  j += ",\"key\":" + String(cfg.key);
+  j += ",\"netdef\":" + String(cfg.netkey == DEFAULT_NETKEY ? 1 : 0);
+  j += ",\"web\":" + String(cfg.web ? 1 : 0);
+  j += ",\"bo\":" + String(brownoutFallback ? 1 : 0);
+  j += ",\"relayed\":" + String(relayed) + ",\"rejected\":" + String(rejected);
+  j += ",\"users\":" + usersJson();
+  j += ",\"peers\":" + peersJson();
+  j += ",\"temp\":" + String(temperatureRead(), 1);
+  j += ",\"heap\":" + String(ESP.getFreeHeap() / 1024);
+  j += ",\"up\":" + String(millis() / 1000);
+  return j + "}\n";
+}
+
+// ======================================================================
+//  Settings
+// ======================================================================
+void startWifi();
+
+String applySetting(const String &key, const String &val) {
+  if (key == "wifi") { cfg.wifiOn = val.toInt() != 0; prefs.putBool("wifi", cfg.wifiOn); startWifi(); }
+  else if (key == "wtx") {
+    float v = val.toFloat();
+    if (v < 2 || v > 20) return "wtx must be 2..20";
+    cfg.wtx = v; prefs.putFloat("wtx", v); brownoutFallback = false;
+    if (cfg.wifiOn) WiFi.setTxPower((wifi_power_t)(int)(v * 4));
+  }
+  else if (key == "wmode") {
+    int v = val.toInt();
+    if (v < 0 || v > 2) return "wmode must be 0..2";
+    cfg.wmode = v; prefs.putInt("wmode", v); startWifi();
+  }
+  else if (key == "ch") {
+    int v = val.toInt();
+    if (v < 1 || v > 13) return "ch must be 1..13";
+    cfg.ch = v; prefs.putInt("ch", v); startWifi();
+  }
+  else if (key == "ssid") {
+    if (val.length() < 1 || val.length() > 32) return "ssid must be 1..32 chars";
+    cfg.ssid = clean(val, 32); prefs.putString("ssid", cfg.ssid); startWifi();
+  }
+  else if (key == "pass") {
+    String v = (val == "-") ? String("") : val;
+    if (v.length() > 0 && (v.length() < 8 || v.length() > 63)) return "pass must be 8..63 chars or -";
+    cfg.pass = v; prefs.putString("pass", v); startWifi();
+  }
+  else if (key == "btx") {
+    int v = val.toInt();
+    if (v < -12 || v > 9) return "btx must be -12..9";
+    cfg.btx = v; prefs.putInt("btx", v); BLE.setPower(v);
+  }
+  else if (key == "blelr") { cfg.bleLr = val.toInt() != 0; prefs.putBool("blelr", cfg.bleLr); }
+  else if (key == "name") {
+    if (val.length() < 1 || val.length() > 12) return "name must be 1..12 chars";
+    cfg.name = clean(val, 12); prefs.putString("name", cfg.name);
+    return "Bluetooth name saved - RESTART to use it";
+  }
+  else if (key == "nick") {
+    if (val.length() < 1) return "nick missing";
+    cfg.nick = clean(val, 12); prefs.putString("nick", cfg.nick);
+  }
+  else if (key == "key") {
+    long v = val.toInt();
+    if (v < 0 || v > 999999) return "key must be 0..999999";
+    cfg.key = v; prefs.putUInt("key", v); bleSec.setStaticPassKey(v);
+  }
+  else if (key == "netkey") {
+    String v = clean(val, 32);
+    if (v.length() < 8) return "netkey must be 8..32 chars";
+    cfg.netkey = v; prefs.putString("netkey", v);
+    c3::deriveKeys(v.c_str(), keys);
+    for (auto &x : users) if (x.kind == 2) x.authed = false;   // Wi-Fi apps must log in again
+  }
+  else if (key == "id") {
+    uint16_t v = parseId(val);
+    if (!v) return "id must be hex 1..FFFF";
+    prefs.putUShort("id", v);
+    if (cfg.ssid == "C3-" + hexId(cfg.id)) prefs.remove("ssid");
+    if (cfg.name == "C3-" + hexId(cfg.id)) prefs.remove("name");
+    if (cfg.nick == hexId(cfg.id)) prefs.remove("nick");
+    return "ID saved - RESTART to use it";
+  }
+  else if (key == "web") { cfg.web = val.toInt() != 0; prefs.putBool("web", cfg.web); }
+  else return "unknown key " + key;
+  return "";
+}
+
+// Commands that another board may run on this one (passkey already checked)
+String remoteCommand(const String &line) {
+  String cmd = line, rest;
+  int sp = line.indexOf(' ');
+  if (sp > 0) { cmd = line.substring(0, sp); rest = line.substring(sp + 1); }
+  cmd.toUpperCase();
+  if (cmd == "GET") return compactStatus();
+  if (cmd == "RESTART") { deferredRestart = true; deferredAt = millis(); return "{\"ok\":1,\"msg\":\"restarting\"}"; }
+  if (cmd == "SET") {
+    int sp2 = rest.indexOf(' ');
+    if (sp2 < 0) return "{\"ok\":0,\"msg\":\"use SET key value\"}";
+    String k = rest.substring(0, sp2), v = rest.substring(sp2 + 1);
+    // settings that could cut this board off are only allowed locally
+    if (k == "wifi" || k == "ch" || k == "ssid" || k == "pass" || k == "id")
+      return "{\"ok\":0,\"msg\":" + q(k + " can only be changed on the board itself") + "}";
+    if (k == "netkey") {   // reply first with the old key, switch afterwards
+      if (clean(v, 32).length() < 8) return "{\"ok\":0,\"msg\":\"netkey must be 8..32 chars\"}";
+      deferredNetkey = v; deferredAt = millis();
+      return "{\"ok\":1,\"msg\":\"network key changes in 1 s\"}";
+    }
+    String e = applySetting(k, v);
+    if (e.length()) return "{\"ok\":0,\"msg\":" + q(e) + "}";
+    return "{\"ok\":1,\"msg\":" + q(k + " = " + v) + ",\"st\":" + compactStatus() + "}";
+  }
+  return "{\"ok\":0,\"msg\":\"unknown command\"}";
+}
+
+// ======================================================================
+//  Incoming radio frames
+// ======================================================================
+void processRaw(const uint8_t *data, int len, const char *via, int rssi, IPAddress ip, const uint8_t *mac) {
+  char plain[240];
+  int n = c3::open(keys, data, len, (uint8_t *)plain, sizeof(plain) - 1);
+  if (n < 0) {
+    rejected++;
+    if (anyMon()) {
+      char who[20];
+      if (mac) snprintf(who, sizeof(who), "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+      else snprintf(who, sizeof(who), "%s", ip.toString().c_str());
+      toMon("{\"t\":\"pkt\",\"d\":\"rej\",\"via\":\"" + String(via) + "\",\"r\":" + String(rssi) + ",\"n\":" +
+            String(len) + ",\"from\":\"" + String(who) + "\"}\n");
+    }
+    return;
+  }
+  plain[n] = 0;
+  Frame f;
+  if (!parseFrame(String(plain), f) || f.src == cfg.id) return;
+
+  bool isWifi = strcmp(via, "wifi") == 0;
+  bool oneHop = f.path.indexOf('>') < 0;
+  Peer *p = findPeer(f.src, true);
+  p->lastSeen = millis();
+  int hops = 1;
+  for (unsigned i = 0; i < f.path.length(); i++) if (f.path[i] == '>') hops++;
+  if (oneHop) {
+    p->neighSeen = millis();
+    p->hops = 1;
+    if (isWifi) { p->ip = ip; p->udpSeen = millis(); }
+    else p->rssi = rssi;
+  } else if (!isNeighbor(*p)) {
+    p->hops = hops;
+  }
+  if (isWifi && nearTarget == f.src && WiFi.isConnected()) rssi = WiFi.RSSI();
+
+  if (f.type == 'H') {                       // hello: nick|ssid (one hop, not relayed)
+    String b[2];
+    if (splitBar(f.body, b, 2) == 2) { p->nick = b[0]; p->ssid = b[1]; }
+    return;
+  }
+  if (markSeen(f.src, f.mid)) return;
+  if (anyMon()) toMon(monJson("rx", f, via, rssi, len));
+
+  String fullPath = f.path + ">" + hexId(cfg.id);
+  bool forMe = f.dst == cfg.id || f.dst == 0;
+
+  if (forMe) {
+    if (f.type == 'P') {                     // presence: nick|users
+      String b[2];
+      if (splitBar(f.body, b, 2) == 2) { p->nick = b[0]; p->users = b[1].toInt(); }
+    } else if (f.type == 'M') {              // chat: user|text
+      String b[2];
+      if (splitBar(f.body, b, 2) == 2) {
+        toAll("{\"t\":\"chat\",\"from\":" + q(hexId(f.src)) + ",\"fn\":" + q(p->nick) + ",\"u\":" + q(b[0]) +
+              ",\"to\":" + q(hexId(f.dst)) + ",\"mid\":" + String(f.mid) + ",\"text\":" + q(b[1]) + ",\"via\":\"" +
+              via + "\",\"rssi\":" + String(rssi) + ",\"p\":" + q(fullPath) + ",\"h\":" + String(hops) + "}\n");
+        sendNew('A', f.src, String(f.mid) + "|" + fullPath);
+      }
+    } else if (f.type == 'A' && f.dst == cfg.id) {   // ack: mid|path
+      String b[2];
+      splitBar(f.body, b, 2);
+      uint16_t mid = b[0].toInt();
+      Pending *pd = findPending(mid);
+      String j = "{\"t\":\"ack\",\"mid\":" + String(mid) + ",\"from\":" + q(hexId(f.src)) + ",\"fn\":" + q(p->nick) +
+                 ",\"via\":\"" + via + "\",\"rssi\":" + String(rssi) + ",\"ms\":" +
+                 String(pd ? (long)(millis() - pd->t) : -1) + ",\"p\":" + q(b[1]) + ",\"h\":" + String(hops) + "}\n";
+      if (pd) sendUser(pd->user, j); else toAll(j);
+    } else if (f.type == 'C' && f.dst == cfg.id) {   // command: passkey|command
+      String b[2];
+      splitBar(f.body, b, 2);
+      String res = (b[0].toInt() == (long)cfg.key) ? remoteCommand(b[1]) : String("{\"ok\":0,\"msg\":\"wrong passkey\"}");
+      sendNew('R', f.src, String(f.mid) + "|" + res);
+      toAll(info("Board " + hexId(f.src) + " ran: " + b[1]));
+    } else if (f.type == 'R' && f.dst == cfg.id) {   // reply: mid|json
+      String b[2];
+      splitBar(f.body, b, 2);
+      Pending *pd = findPending(b[0].toInt());
+      String j = "{\"t\":\"remote\",\"from\":" + q(hexId(f.src)) + ",\"fn\":" + q(p->nick) + ",\"via\":\"" + via +
+                 "\",\"rssi\":" + String(rssi) + ",\"p\":" + q(fullPath) + ",\"ms\":" +
+                 String(pd ? (long)(millis() - pd->t) : -1) + ",\"body\":" + (b[1].startsWith("{") ? b[1] : q(b[1])) + "}\n";
+      if (pd) sendUser(pd->user, j); else toAll(j);
+    }
+  }
+
+  // relay (multi-hop) when it is not only for me
+  if (f.dst != cfg.id && f.ttl > 0) {
+    f.ttl--;
+    f.path = fullPath;
+    relayed++;
+    radioSend(f);
   }
 }
 
 void onEspNowRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  if (len > 250) return;
   Pkt k;
-  if (len > 250) len = 250;
   memcpy(k.d, data, len);
-  k.d[len] = 0;
   k.len = len;
   k.rssi = (info && info->rx_ctrl) ? info->rx_ctrl->rssi : 0;
+  if (info && info->src_addr) memcpy(k.mac, info->src_addr, 6); else memset(k.mac, 0, 6);
   xQueueSend(pktQueue, &k, 0);
 }
 
 // ======================================================================
-//  Link upkeep: hello, near/far switching, link change events
+//  Link upkeep: hello, presence, near/far, link events
 // ======================================================================
 void linkTask() {
   if (!cfg.wifiOn) return;
   uint32_t now = millis();
+
+  if (now - lastPresence > 15000) {
+    lastPresence = now;
+    sendNew('P', 0, cfg.nick + "|" + String(countKind(1) + countKind(2)));
+  }
   if (now - lastHello < 2000) return;
   lastHello = now;
 
-  String hello = "H|" + String(cfg.id) + "|" + cfg.ssid;
-  esp_now_send(BCAST, (const uint8_t *)hello.c_str(), hello.length());
+  Frame h;
+  h.type = 'H'; h.src = cfg.id; h.dst = 0; h.mid = 0; h.ttl = 0; h.path = hexId(cfg.id);
+  h.body = cfg.nick + "|" + cfg.ssid;
+  radioSend(h);   // ESP-NOW
 
-  // Wi-Fi link: STA side knows the other board as its gateway
-  if (nearTarget && WiFi.isConnected()) {
-    Peer *p = findPeer(nearTarget, true);
-    p->ip = WiFi.gatewayIP();
-  }
+  if (nearTarget && WiFi.isConnected()) findPeer(nearTarget, true)->ip = WiFi.gatewayIP();
+  // hello over the Wi-Fi link too, so both sides know it works
+  String plain = plainOf(h);
+  uint8_t nonce[12], out[250];
+  uint32_t r1 = esp_random(), r2 = esp_random(), c = ++nonceCounter;
+  memcpy(nonce, &r1, 4); memcpy(nonce + 4, &r2, 4); memcpy(nonce + 8, &c, 4);
+  size_t n = c3::seal(keys, nonce, (const uint8_t *)plain.c_str(), plain.length(), out, sizeof(out));
   for (auto &p : peers) {
-    if (p.id && p.ip != IPAddress() && (WiFi.isConnected() || WiFi.softAPgetStationNum() > 0)) {
+    if (p.id && p.ip != IPAddress() && (WiFi.isConnected() || WiFi.softAPgetStationNum() > 0) && n) {
       udp.beginPacket(p.ip, LINK_PORT);
-      udp.print(hello);
+      udp.write(out, n);
       udp.endPacket();
     }
   }
 
-  // Near/far: the board with the higher ID joins the lower ID's hotspot
+  // near: the board with the higher ID joins the lower ID's hotspot
   if (WiFi.isConnected()) {
     if (WiFi.RSSI() < FAR_RSSI) {
-      Serial.println("Peer too far -> back to ESP-NOW");
       WiFi.disconnect();
       Peer *p = findPeer(nearTarget, false);
       if (p) p->udpSeen = 0;
       nearTarget = 0;
     }
   } else {
-    if (nearTarget && now - nearAttempt > 12000) {   // attempt timed out
-      WiFi.disconnect();
-      nearTarget = 0;
-    }
+    if (nearTarget && now - nearAttempt > 12000) { WiFi.disconnect(); nearTarget = 0; }
     if (!nearTarget && now - nearAttempt > 20000) {
       for (auto &p : peers) {
-        if (p.id && p.id < cfg.id && p.ssid.length() && now - p.lastSeen < PEER_TIMEOUT && p.rssi > NEAR_RSSI) {
-          Serial.printf("Peer %d is near (%d dBm) -> joining %s\n", p.id, p.rssi, p.ssid.c_str());
+        if (p.id && p.id < cfg.id && p.ssid.length() && isNeighbor(p) && p.rssi > NEAR_RSSI) {
           nearTarget = p.id;
           nearAttempt = now;
           WiFi.begin(p.ssid.c_str(), cfg.pass.length() >= 8 ? cfg.pass.c_str() : nullptr);
@@ -353,13 +723,13 @@ void linkTask() {
     }
   }
 
-  // Tell the phone when a board's link changes
   for (auto &p : peers) {
     if (!p.id) continue;
     String v = peerVia(p);
     if (v != p.via) {
       p.via = v;
-      out("{\"t\":\"link\",\"peer\":" + String(p.id) + ",\"via\":\"" + v + "\",\"rssi\":" + String(peerRssi(p)) + "}\n");
+      toAll("{\"t\":\"link\",\"peer\":" + q(hexId(p.id)) + ",\"fn\":" + q(p.nick) + ",\"via\":\"" + v + "\",\"rssi\":" +
+            String(peerRssi(p)) + ",\"h\":" + String(p.hops) + "}\n");
     }
   }
 }
@@ -367,13 +737,9 @@ void linkTask() {
 // ======================================================================
 //  Wi-Fi
 // ======================================================================
-void applyWifiTx() {
-  if (cfg.wifiOn) WiFi.setTxPower((wifi_power_t)(int)(cfg.wtx * 4));
-}
-
 void startWifi() {
   esp_now_deinit();
-  if (tcpCli) tcpCli.stop();
+  for (auto &c : tcpCli) if (c) c.stop();
   udp.stop();
   WiFi.softAPdisconnect(true);
   WiFi.disconnect();
@@ -385,14 +751,14 @@ void startWifi() {
   WiFi.mode(WIFI_AP_STA);
   WiFi.setAutoReconnect(false);
   const char *pw = cfg.pass.length() >= 8 ? cfg.pass.c_str() : nullptr;
-  WiFi.softAP(cfg.ssid.c_str(), pw, cfg.ch);
+  WiFi.softAP(cfg.ssid.c_str(), pw, cfg.ch, 0, 10);   // up to 10 phones
   WiFi.softAPConfig(apIP(), apIP(), IPAddress(255, 255, 255, 0));
   uint8_t p = cfg.wmode == 0 ? WIFI_PROTOCOL_11B
             : cfg.wmode == 1 ? (WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G)
                              : (WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
   esp_wifi_set_protocol(WIFI_IF_AP, p);
   esp_wifi_set_protocol(WIFI_IF_STA, p);
-  applyWifiTx();
+  WiFi.setTxPower((wifi_power_t)(int)(cfg.wtx * 4));
 
   if (esp_now_init() == ESP_OK) {
     esp_now_register_recv_cb(onEspNowRecv);
@@ -400,30 +766,13 @@ void startWifi() {
     memcpy(peer.peer_addr, BCAST, 6);
     peer.channel = 0;
     peer.ifidx = WIFI_IF_STA;
-    peer.encrypt = false;
+    peer.encrypt = false;   // frames are encrypted by c3crypto
     esp_now_add_peer(&peer);
-  } else {
-    Serial.println("ESP-NOW init failed");
   }
   udp.begin(LINK_PORT);
   tcpSrv.end();
   tcpSrv.begin();
   tcpSrv.setNoDelay(true);
-}
-
-String apClientsJson() {
-  String j = "[";
-  if (cfg.wifiOn) {
-    wifi_sta_list_t list;
-    memset(&list, 0, sizeof(list));
-    if (esp_wifi_ap_get_sta_list(&list) == ESP_OK) {
-      for (int i = 0; i < list.num; i++) {
-        if (i) j += ",";
-        j += String(list.sta[i].rssi);
-      }
-    }
-  }
-  return j + "]";
 }
 
 String wifiScanJson() {
@@ -432,164 +781,85 @@ String wifiScanJson() {
   String j = "{\"t\":\"scan\",\"list\":[";
   for (int i = 0; i < n && i < 20; i++) {
     if (i) j += ",";
-    j += "{\"s\":\"" + jsonEsc(WiFi.SSID(i)) + "\",\"r\":" + String(WiFi.RSSI(i)) + ",\"c\":" + String(WiFi.channel(i)) + "}";
+    j += "{\"s\":" + q(WiFi.SSID(i)) + ",\"r\":" + String(WiFi.RSSI(i)) + ",\"c\":" + String(WiFi.channel(i)) + "}";
   }
   WiFi.scanDelete();
   return j + "]}\n";
 }
 
 // ======================================================================
-//  Status
+//  Phone commands
 // ======================================================================
-String statusJson() {
-  String j = "{\"t\":\"st\",\"fw\":\"" FW_VERSION "\"";
-  j += ",\"id\":" + String(cfg.id);
-  j += ",\"wifi\":" + String(cfg.wifiOn ? 1 : 0);
-  j += ",\"ssid\":\"" + jsonEsc(cfg.ssid) + "\"";
-  j += ",\"ip\":\"" + apIP().toString() + "\"";
-  j += ",\"open\":" + String(cfg.pass.length() >= 8 ? 0 : 1);
-  j += ",\"ch\":" + String(cfg.ch);
-  j += ",\"wtx\":" + String(cfg.wifiOn ? WiFi.getTxPower() / 4.0 : cfg.wtx, 2);
-  j += ",\"wmode\":" + String(cfg.wmode);
-  j += ",\"cl\":" + apClientsJson();
-  j += ",\"near\":" + String(WiFi.isConnected() ? nearTarget : 0);
-  j += ",\"peers\":" + peersJson();
-  j += ",\"btx\":" + String(BLE.getPower());
-  j += ",\"name\":\"" + jsonEsc(cfg.name) + "\"";
-  j += ",\"key\":" + String(cfg.key);
-  j += ",\"mtu\":" + String(connMtu);
-  j += ",\"ble\":" + String(connHandle != 0xFFFF ? 1 : 0);
-  j += ",\"tcp\":" + String(tcpCli && tcpCli.connected() ? 1 : 0);
-  if (connHandle != 0xFFFF) {
-    BLEConnInfo ci = bleServer.getConnInfo(connHandle);
-    if (ci) {
-      j += ",\"txphy\":" + String((int)ci.getTxPhy());
-      j += ",\"rxphy\":" + String((int)ci.getRxPhy());
-    }
-  }
-  j += ",\"temp\":" + String(temperatureRead(), 1);
-  j += ",\"heap\":" + String(ESP.getFreeHeap() / 1024);
-  j += ",\"up\":" + String(millis() / 1000);
-  return j + "}\n";
-}
-
-// ======================================================================
-//  Settings change (Bluetooth, TCP and web page)
-// ======================================================================
-String applySetting(const String &key, const String &val) {
-  if (key == "wifi") {
-    cfg.wifiOn = val.toInt() != 0;
-    prefs.putBool("wifi", cfg.wifiOn);
-    startWifi();
-  } else if (key == "wtx") {
-    float v = val.toFloat();
-    if (v < 2 || v > 20) return "wtx must be 2..20";
-    cfg.wtx = v;
-    prefs.putFloat("wtx", v);
-    applyWifiTx();
-  } else if (key == "wmode") {
-    int v = val.toInt();
-    if (v < 0 || v > 2) return "wmode must be 0..2";
-    cfg.wmode = v;
-    prefs.putInt("wmode", v);
-    startWifi();
-  } else if (key == "ch") {
-    int v = val.toInt();
-    if (v < 1 || v > 13) return "ch must be 1..13";
-    cfg.ch = v;
-    prefs.putInt("ch", v);
-    startWifi();
-  } else if (key == "ssid") {
-    if (val.length() < 1 || val.length() > 32) return "ssid must be 1..32 chars";
-    cfg.ssid = val;
-    prefs.putString("ssid", val);
-    startWifi();
-  } else if (key == "pass") {
-    String v = (val == "-") ? String("") : val;
-    if (v.length() > 0 && (v.length() < 8 || v.length() > 63)) return "pass must be 8..63 chars or -";
-    cfg.pass = v;
-    prefs.putString("pass", v);
-    startWifi();
-  } else if (key == "btx") {
-    int v = val.toInt();
-    if (v < -12 || v > 9) return "btx must be -12..9";
-    cfg.btx = v;
-    prefs.putInt("btx", v);
-    BLE.setPower(v);
-  } else if (key == "name") {
-    if (val.length() < 1 || val.length() > 12) return "name must be 1..12 chars";
-    cfg.name = val;
-    prefs.putString("name", val);
-  } else if (key == "key") {
-    long v = val.toInt();
-    if (v < 0 || v > 999999) return "key must be 0..999999";
-    cfg.key = v;
-    prefs.putUInt("key", v);
-    bleSec.setStaticPassKey(v);
-  } else if (key == "phy") {
-    int v = val.toInt();
-    if (v < 1 || v > 3) return "phy must be 1..3";
-    if (connHandle == 0xFFFF) return "not connected by Bluetooth";
-    BTStatus s = bleServer.setPhy(connHandle, (BLEPhy)v, (BLEPhy)v);
-    if (!s) return String("phy failed: ") + s.toString();
-  } else if (key == "id") {
-    int v = val.toInt();
-    if (v < 1 || v > 200) return "id must be 1..200";
-    prefs.putInt("id", v);
-    // hotspot and Bluetooth names follow the new ID unless you set your own
-    if (cfg.ssid == "C3-" + String(cfg.id)) prefs.remove("ssid");
-    if (cfg.name == "C3-" + String(cfg.id)) prefs.remove("name");
-    return "id saved - send RESTART to use it";
-  } else {
-    return "unknown key " + key;
-  }
-  return "";
-}
-
-// ======================================================================
-//  Commands from the phone (run in loop())
-// ======================================================================
-void handleCommand(String line) {
+void handleCommand(int u, String line) {
   line.trim();
-  if (!line.length()) return;
+  if (!line.length() || u < 0) return;
+  User &me = users[u];
   String cmd = line, rest = "";
   int sp = line.indexOf(' ');
   if (sp > 0) { cmd = line.substring(0, sp); rest = line.substring(sp + 1); }
   cmd.toUpperCase();
 
-  if (cmd == "GET") {
-    out(statusJson());
-  } else if (cmd == "MSG") {
-    int sp2 = rest.indexOf(' ');
-    if (sp2 < 0) { out(errJson("use: MSG id text")); return; }
-    int dst = rest.substring(0, sp2).toInt();
-    String text = rest.substring(sp2 + 1);
-    if (text.length() > 180) text = text.substring(0, 180);
-    uint16_t mid = ++msgCounter;
-    String via = sendPeer(dst, "M|" + String(cfg.id) + "|" + String(dst) + "|" + String(mid) + "|" + text);
-    pending[pendingPos] = {mid, dst, millis()};
-    pendingPos = (pendingPos + 1) % 8;
-    out("{\"t\":\"sent\",\"mid\":" + String(mid) + ",\"to\":" + String(dst) + ",\"via\":\"" + via + "\"}\n");
-  } else if (cmd == "SET") {
-    int sp2 = rest.indexOf(' ');
-    if (sp2 < 0) { out(errJson("use: SET key value")); return; }
-    String err = applySetting(rest.substring(0, sp2), rest.substring(sp2 + 1));
-    if (err.length()) out(errJson(err));
-    delay(200);
-    out(statusJson());
-  } else if (cmd == "SCAN") {
-    out(wifiScanJson());
-  } else if (cmd == "UNPAIR") {
-    out("{\"t\":\"msg\",\"msg\":\"all pairings removed\"}\n");
-    delay(200);
-    bleSec.deleteAllBonds();
-  } else if (cmd == "RESTART") {
-    out("{\"t\":\"msg\",\"msg\":\"restarting\"}\n");
-    delay(500);
-    ESP.restart();
-  } else {
-    out(errJson("unknown command"));
+  if (cmd == "AUTH") {
+    if (rest == cfg.netkey) {
+      me.authed = true;
+      sendUser(u, info("logged in"));
+      sendUser(u, statusJson(u));
+    } else {
+      sendUser(u, err("wrong network key"));
+      if (me.kind == 2) { tcpCli[me.tcp].stop(); }
+    }
+    return;
   }
+  if (!me.authed) { sendUser(u, err("send AUTH <network key> first")); return; }
+
+  if (cmd == "GET") sendUser(u, statusJson(u));
+  else if (cmd == "NAME") { me.name = clean(rest, 16); if (!me.name.length()) me.name = "phone"; sendUser(u, statusJson(u)); }
+  else if (cmd == "MON") { me.mon = rest.toInt() != 0; sendUser(u, info(me.mon ? "monitor on" : "monitor off")); }
+  else if (cmd == "MSG") {
+    int sp2 = rest.indexOf(' ');
+    if (sp2 < 0) { sendUser(u, err("use: MSG id text")); return; }
+    uint16_t dst = parseId(rest.substring(0, sp2));
+    String text = rest.substring(sp2 + 1);
+    if (text.length() > 150) text = text.substring(0, 150);
+    // phones on this board see it right away
+    if (dst == 0 || dst == cfg.id) {
+      toAll("{\"t\":\"chat\",\"from\":" + q(hexId(cfg.id)) + ",\"fn\":" + q(cfg.nick) + ",\"u\":" + q(me.name) +
+            ",\"to\":" + q(hexId(dst)) + ",\"mid\":0,\"text\":" + q(text) + ",\"via\":\"local\",\"rssi\":0,\"p\":" +
+            q(hexId(cfg.id)) + ",\"h\":0}\n", u);
+    }
+    if (dst == cfg.id) {
+      sendUser(u, "{\"t\":\"sent\",\"mid\":0,\"to\":" + q(hexId(dst)) + ",\"via\":\"local\"}\n");
+      return;
+    }
+    String via;
+    uint16_t mid = sendNew('M', dst, me.name + "|" + text, &via);
+    addPending(mid, u);
+    sendUser(u, "{\"t\":\"sent\",\"mid\":" + String(mid) + ",\"to\":" + q(hexId(dst)) + ",\"via\":\"" + via + "\"}\n");
+  }
+  else if (cmd == "RCMD") {   // RCMD <id> <passkey> <command>
+    String a[3];
+    int p1 = rest.indexOf(' '), p2 = p1 > 0 ? rest.indexOf(' ', p1 + 1) : -1;
+    if (p1 < 0 || p2 < 0) { sendUser(u, err("use: RCMD id passkey command")); return; }
+    uint16_t dst = parseId(rest.substring(0, p1));
+    String pk = rest.substring(p1 + 1, p2), c = rest.substring(p2 + 1);
+    if (dst == cfg.id) { sendUser(u, err("that is this board - use SET")); return; }
+    String via;
+    uint16_t mid = sendNew('C', dst, pk + "|" + c, &via);
+    addPending(mid, u);
+    sendUser(u, "{\"t\":\"sent\",\"mid\":" + String(mid) + ",\"to\":" + q(hexId(dst)) + ",\"via\":\"" + via + "\",\"cmd\":" + q(c) + "}\n");
+  }
+  else if (cmd == "SET") {
+    int sp2 = rest.indexOf(' ');
+    if (sp2 < 0) { sendUser(u, err("use: SET key value")); return; }
+    String e = applySetting(rest.substring(0, sp2), rest.substring(sp2 + 1));
+    if (e.length()) sendUser(u, e.indexOf("saved") >= 0 ? info(e) : err(e));
+    delay(150);
+    if (me.authed) sendUser(u, statusJson(u));
+  }
+  else if (cmd == "SCAN") sendUser(u, wifiScanJson());
+  else if (cmd == "UNPAIR") { sendUser(u, info("all Bluetooth pairings removed")); delay(200); bleSec.deleteAllBonds(); }
+  else if (cmd == "RESTART") { toAll(info("board restarting")); delay(500); ESP.restart(); }
+  else sendUser(u, err("unknown command"));
 }
 
 // ======================================================================
@@ -597,10 +867,7 @@ void handleCommand(String line) {
 // ======================================================================
 void startBle() {
   BTStatus st = BLE.begin(cfg.name);
-  if (!st) {
-    Serial.printf("BLE init failed: %s\n", st.toString());
-    return;
-  }
+  if (!st) { Serial.printf("BLE init failed: %s\n", st.toString()); return; }
   BLE.setPower(cfg.btx);
   BLE.setMTU(247);
 
@@ -610,33 +877,32 @@ void startBle() {
   bleSec.setAuthenticationMode(true, true, true);
 
   bleServer = BLE.createServer();
-  bleServer.onConnect([](BLEServer &s, const BLEConnInfo &conn) {
-    connHandle = conn.getHandle();
-    connMtu = conn.getMTU();
+  bleServer.onConnect([](BLEServer &s, const BLEConnInfo &c) {
+    Ev e = {}; e.kind = 1; e.conn = c.getHandle(); e.mtu = c.getMTU(); xQueueSend(evQueue, &e, 0);
   });
-  bleServer.onDisconnect([](BLEServer &s, const BLEConnInfo &conn, uint8_t reason) {
-    connHandle = 0xFFFF;
-    connMtu = 23;
+  bleServer.onDisconnect([](BLEServer &s, const BLEConnInfo &c, uint8_t r) {
+    Ev e = {}; e.kind = 2; e.conn = c.getHandle(); xQueueSend(evQueue, &e, 0);
   });
-  bleServer.onMtuChanged([](BLEServer &s, const BLEConnInfo &conn, uint16_t mtu) { connMtu = mtu; });
+  bleServer.onMtuChanged([](BLEServer &s, const BLEConnInfo &c, uint16_t mtu) {
+    Ev e = {}; e.kind = 3; e.conn = c.getHandle(); e.mtu = mtu; xQueueSend(evQueue, &e, 0);
+  });
   bleServer.advertiseOnDisconnect(true);
 
   BLEService svc = bleServer.createService(SVC_UUID);
-  BLECharacteristic rxChr = svc.createCharacteristic(
-      RX_UUID, BLEProperty::Write | BLEProperty::WriteNR, BLEPermission::WriteAuthenticated);
-  txChr = svc.createCharacteristic(
-      TX_UUID, BLEProperty::Read | BLEProperty::Notify, BLEPermission::ReadAuthenticated);
+  BLECharacteristic rxChr = svc.createCharacteristic(RX_UUID, BLEProperty::Write | BLEProperty::WriteNR,
+                                                     BLEPermission::WriteAuthenticated);
+  txChr = svc.createCharacteristic(TX_UUID, BLEProperty::Read | BLEProperty::Notify, BLEPermission::ReadAuthenticated);
   txChr.setValue("C3");
-
-  rxChr.onWrite([](BLECharacteristic &chr, const BLEConnInfo &conn) {
-    Cmd c;
+  rxChr.onWrite([](BLECharacteristic &chr, const BLEConnInfo &c) {
+    Ev e = {};
+    e.kind = 0;
+    e.conn = c.getHandle();
     String v = chr.getStringValue();
-    strncpy(c.text, v.c_str(), sizeof(c.text) - 1);
-    c.text[sizeof(c.text) - 1] = 0;
-    xQueueSend(cmdQueue, &c, 0);
+    strncpy(e.text, v.c_str(), sizeof(e.text) - 1);
+    xQueueSend(evQueue, &e, 0);
   });
-
   bleServer.start();
+
   BLEAdvertising adv = BLE.getAdvertising();
   adv.addServiceUUID(SVC_UUID);
   adv.setScanResponse(true);
@@ -644,133 +910,127 @@ void startBle() {
   adv.start();
 }
 
-// ======================================================================
-//  Tiny web page
-// ======================================================================
-String pageHead(const char *title, int refresh) {
-  String h = F("<!DOCTYPE html><html><head><meta name=viewport content='width=device-width'>");
-  if (refresh) h += "<meta http-equiv=refresh content=" + String(refresh) + ">";
-  h += F("<style>body{font-family:sans-serif;margin:8px}td{padding:2px 8px}</style></head><body>"
-         "<a href=/>Home</a> | <a href=/wscan>WiFi scan</a> | <a href=/cfg>Settings</a><h3>");
-  h += title;
-  return h + "</h3>";
+void handleBleEvent(const Ev &e) {
+  if (e.kind == 1) {
+    int u = newUser(1);
+    if (u < 0) { bleServer.disconnect(e.conn); return; }
+    users[u].conn = e.conn;
+    users[u].mtu = e.mtu;
+    users[u].authed = true;   // Bluetooth link is passkey-paired
+    if (cfg.bleLr) { phyConn = e.conn; phyAt = millis(); }
+    if (countKind(1) < MAX_BLE) BLE.startAdvertising();   // let more phones join
+  } else if (e.kind == 2) {
+    int u = bleUser(e.conn);
+    if (u >= 0) users[u] = User();
+  } else if (e.kind == 3) {
+    int u = bleUser(e.conn);
+    if (u >= 0) users[u].mtu = e.mtu;
+  } else {
+    handleCommand(bleUser(e.conn), String(e.text));
+  }
 }
 
-String row(const String &a, const String &b) { return "<tr><td>" + a + "</td><td><b>" + b + "</b></td></tr>"; }
-
+// ======================================================================
+//  Web page (off by default, turn on from the app: SET web 1)
+// ======================================================================
 void webHome() {
-  String h = pageHead(("C3 board #" + String(cfg.id)).c_str(), 2);
-  h += F("<table>");
-  h += row("Phones on hotspot (dBm)", apClientsJson());
-  h += row("WiFi TX", String(WiFi.getTxPower() / 4.0, 1) + " dBm");
-  h += row("Channel", String(cfg.ch));
-  h += row("BLE TX", String(BLE.getPower()) + " dBm");
-  h += row("BLE phone", connHandle != 0xFFFF ? "connected" : "-");
-  h += F("</table><br><b>Other boards</b><table>");
+  if (!cfg.web) { web.send(403, "text/plain", "Web page is off. Use the C3 Control app."); return; }
+  String h = F("<!DOCTYPE html><html><head><meta name=viewport content='width=device-width'>"
+               "<meta http-equiv=refresh content=3><style>body{font-family:sans-serif;margin:8px}"
+               "td{padding:2px 8px}</style></head><body>");
+  h += "<h3>C3 board " + hexId(cfg.id) + " (" + cfg.nick + ")</h3><table>";
+  h += "<tr><td>Phones</td><td>" + String(countKind(1)) + " BLE, " + String(countKind(2)) + " Wi-Fi</td></tr>";
+  h += "<tr><td>WiFi TX</td><td>" + String(WiFi.getTxPower() / 4.0, 1) + " dBm</td></tr>";
   for (auto &p : peers) {
     if (!p.id) continue;
-    h += row("#" + String(p.id), peerVia(p) + " " + String(peerRssi(p)) + " dBm");
+    h += "<tr><td>" + hexId(p.id) + " " + p.nick + "</td><td>" + peerVia(p) + " " + String(peerRssi(p)) + " dBm</td></tr>";
   }
-  h += F("</table><br><table>");
-  h += row("Temp", String(temperatureRead(), 1) + " C");
-  h += row("Free RAM", String(ESP.getFreeHeap() / 1024) + " KB");
-  h += row("Uptime", String(millis() / 1000) + " s");
-  h += F("</table></body></html>");
+  h += "<tr><td>Free RAM</td><td>" + String(ESP.getFreeHeap() / 1024) + " KB</td></tr></table></body></html>";
   web.send(200, "text/html", h);
-}
-
-void webScan() {
-  String h = pageHead("WiFi networks", 0);
-  int n = WiFi.scanNetworks();
-  h += F("<table><tr><td>SSID</td><td>RSSI</td><td>Ch</td></tr>");
-  for (int i = 0; i < n; i++) {
-    h += "<tr><td>" + htmlEsc(WiFi.SSID(i)) + "</td><td>" + String(WiFi.RSSI(i)) + "</td><td>" + String(WiFi.channel(i)) + "</td></tr>";
-  }
-  WiFi.scanDelete();
-  web.send(200, "text/html", h + "</table></body></html>");
-}
-
-void webCfg() {
-  String h = pageHead("Settings", 0);
-  h += F("<form action=/set><table>");
-  h += "<tr><td>WiFi TX dBm (2-20)</td><td><input name=wtx size=4 value=" + String(cfg.wtx, 1) + "></td></tr>";
-  h += "<tr><td>WiFi mode 0=b 1=bg 2=bgn</td><td><input name=wmode size=2 value=" + String(cfg.wmode) + "></td></tr>";
-  h += "<tr><td>Channel (1-13)</td><td><input name=ch size=2 value=" + String(cfg.ch) + "></td></tr>";
-  h += "<tr><td>BLE TX dBm (-12..9)</td><td><input name=btx size=3 value=" + String(cfg.btx) + "></td></tr>";
-  h += F("</table><br><input type=submit value=Save></form><p>Changing mode or channel restarts the hotspot - rejoin it.</p></body></html>");
-  web.send(200, "text/html", h);
-}
-
-void webSet() {
-  String err;
-  const char *keys[] = {"wtx", "btx", "wmode", "ch"};
-  for (const char *k : keys) {
-    if (!web.hasArg(k)) continue;
-    String v = web.arg(k);
-    bool same = (String(k) == "wmode" && v.toInt() == cfg.wmode) || (String(k) == "ch" && v.toInt() == cfg.ch);
-    if (same) continue;
-    String e = applySetting(k, v);
-    if (e.length()) err += e + "<br>";
-  }
-  if (err.length()) {
-    web.send(200, "text/html", pageHead("Error", 0) + err + "</body></html>");
-    return;
-  }
-  web.sendHeader("Location", "/");
-  web.send(303);
 }
 
 // ======================================================================
 void setup() {
   Serial.begin(115200);
   delay(500);
-  cmdQueue = xQueueCreate(6, sizeof(Cmd));
+  evQueue = xQueueCreate(8, sizeof(Ev));
   pktQueue = xQueueCreate(10, sizeof(Pkt));
+  for (int i = 0; i < MAX_TCP; i++) tcpUser[i] = -1;
   loadSettings();
+
+  // High Wi-Fi power can brown out some SuperMini boards: fall back if that happened
+  if (esp_reset_reason() == ESP_RST_BROWNOUT && cfg.wtx > 8.5) {
+    cfg.wtx = 8.5;
+    prefs.putFloat("wtx", 8.5);
+    brownoutFallback = true;
+  }
+
   startWifi();
   startBle();
-
   web.on("/", webHome);
-  web.on("/wscan", webScan);
-  web.on("/cfg", webCfg);
-  web.on("/set", webSet);
   web.begin();
-  Serial.printf("Board #%d  hotspot %s  http://%s  BLE %s (passkey %06lu)\n", cfg.id, cfg.ssid.c_str(),
-                apIP().toString().c_str(), cfg.name.c_str(), (unsigned long)cfg.key);
+  Serial.printf("Board %s (%s)  hotspot %s  app port %d  BLE %s passkey %06lu\n", hexId(cfg.id).c_str(),
+                cfg.nick.c_str(), cfg.ssid.c_str(), APP_PORT, cfg.name.c_str(), (unsigned long)cfg.key);
 }
 
 void loop() {
-  // phone commands over Bluetooth
-  Cmd c;
-  if (xQueueReceive(cmdQueue, &c, 0) == pdTRUE) handleCommand(String(c.text));
+  // Bluetooth events and commands
+  Ev e;
+  while (xQueueReceive(evQueue, &e, 0) == pdTRUE) handleBleEvent(e);
 
-  // phone commands over Wi-Fi (TCP, one line per command)
+  // ask the newest Bluetooth phone for Long Range (Coded PHY) after pairing settles
+  if (phyConn != 0xFFFF && millis() - phyAt > 2500) {
+    bleServer.setPhy(phyConn, BLEPhy::PHY_Coded, BLEPhy::PHY_Coded);
+    phyConn = 0xFFFF;
+  }
+
   if (cfg.wifiOn) {
-    if (!tcpCli || !tcpCli.connected()) {
-      WiFiClient n = tcpSrv.accept();
-      if (n) { tcpCli = n; tcpCli.setNoDelay(true); tcpLine = ""; }
+    // Wi-Fi app connections
+    WiFiClient nc = tcpSrv.accept();
+    if (nc) {
+      int slot = -1;
+      for (int i = 0; i < MAX_TCP; i++) if (!tcpCli[i] || !tcpCli[i].connected()) { slot = i; break; }
+      int u = slot >= 0 ? newUser(2) : -1;
+      if (u < 0) { nc.print(err("board full")); nc.stop(); }
+      else {
+        if (tcpUser[slot] >= 0 && users[tcpUser[slot]].kind == 2) users[tcpUser[slot]] = User();
+        tcpCli[slot] = nc;
+        tcpCli[slot].setNoDelay(true);
+        tcpBuf[slot] = "";
+        tcpUser[slot] = u;
+        users[u].tcp = slot;
+      }
     }
-    while (tcpCli && tcpCli.connected() && tcpCli.available()) {
-      char ch = tcpCli.read();
-      if (ch == '\n') { handleCommand(tcpLine); tcpLine = ""; }
-      else if (tcpLine.length() < 200) tcpLine += ch;
+    for (int i = 0; i < MAX_TCP; i++) {
+      int u = tcpUser[i];
+      if (u < 0) continue;
+      if (!tcpCli[i].connected()) { users[u] = User(); tcpUser[i] = -1; continue; }
+      while (tcpCli[i].available()) {
+        char ch = tcpCli[i].read();
+        if (ch == '\n') { handleCommand(u, tcpBuf[i]); tcpBuf[i] = ""; }
+        else if (tcpBuf[i].length() < 220) tcpBuf[i] += ch;
+      }
     }
 
-    // other boards: ESP-NOW (from callback) and near Wi-Fi (UDP)
+    // other boards
     Pkt k;
-    while (xQueueReceive(pktQueue, &k, 0) == pdTRUE) processPkt(String(k.d), "espnow", k.rssi, IPAddress());
+    while (xQueueReceive(pktQueue, &k, 0) == pdTRUE) processRaw(k.d, k.len, "espnow", k.rssi, IPAddress(), k.mac);
     int n = udp.parsePacket();
     while (n > 0) {
-      char buf[251];
-      int len = udp.read((uint8_t *)buf, 250);
-      if (len > 0) {
-        buf[len] = 0;
-        processPkt(String(buf), "wifi", 0, udp.remoteIP());
-      }
+      uint8_t buf[250];
+      int len = udp.read(buf, sizeof(buf));
+      if (len > 0) processRaw(buf, len, "wifi", 0, udp.remoteIP(), nullptr);
       n = udp.parsePacket();
     }
     linkTask();
   }
+
+  // delayed actions (after replying to the other board)
+  if (deferredNetkey.length() && millis() - deferredAt > 1000) {
+    applySetting("netkey", deferredNetkey);
+    deferredNetkey = "";
+  }
+  if (deferredRestart && millis() - deferredAt > 1000) ESP.restart();
 
   web.handleClient();
   delay(2);
