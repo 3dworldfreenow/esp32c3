@@ -22,6 +22,7 @@
  *   RCMD <id> <passkey> <command>  run GET / SET k v / RESTART on another board
  *   SET <key> <value>              wifi wtx wmode ch ssid pass btx blelr name nick key netkey id web
  *   FILE <id|0> <fid> <i> <n> <data>   photo / voice / video in chunks (i=0: "type;name;bytes")
+ *   RADAR on <id,id,..> <rate> | RADAR off | RADAR state     Wi-Fi radar (CSI motion sensing)
  *   SCAN  UNPAIR  RESTART
  */
 
@@ -168,7 +169,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.1"
+#define FW_VERSION "3.2"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -281,6 +282,8 @@ void bleDisconnect(uint16_t conn);
 void bleStartAdv();
 void bleRequestPhy(uint16_t conn, int phy);
 void startBle();
+void radarApply(const String &body);
+String radarJson(const String &body);
 uint16_t phyConn = 0xFFFF;
 uint32_t phyAt = 0;
 
@@ -828,6 +831,11 @@ void processRaw(const uint8_t *data, int len, const char *via, int rssi, IPAddre
               ",\"fid\":" + q(b[0]) + ",\"i\":" + b[1] + ",\"n\":" + b[2] + ",\"d\":" + q(b[3]) + ",\"via\":\"" + via +
               "\",\"rssi\":" + String(rssi) + ",\"p\":" + q(fullPath) + "}\n");
       }
+    } else if (f.type == 'Z') {              // radar on/off for selected boards
+      radarApply(f.body);
+    } else if (f.type == 'Y' && f.dst == cfg.id) {   // radar report for the board that started it
+      String j = radarJson(f.body);
+      if (j.length()) toAll(j);
     } else if (f.type == 'R' && f.dst == cfg.id) {   // reply: mid|json
       String b[2];
       splitBar(f.body, b, 2);
@@ -850,12 +858,226 @@ void processRaw(const uint8_t *data, int len, const char *via, int rssi, IPAddre
 
 void onEspNowRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
   if (len > 250) return;
+  if (len == 4 && data[0] == 'R' && data[1] == 'P') return;   // radar ping (its CSI is read separately)
   Pkt k;
   memcpy(k.d, data, len);
   k.len = len;
   k.rssi = (info && info->rx_ctrl) ? info->rx_ctrl->rssi : 0;
   if (info && info->src_addr) memcpy(k.mac, info->src_addr, 6); else memset(k.mac, 0, 6);
   xQueueSend(pktQueue, &k, 0);
+}
+
+// ======================================================================
+//  Wi-Fi radar (CSI motion sensing)
+//  Selected boards send small pings to each other ~20x per second. Each board
+//  reads the Wi-Fi Channel State Information (CSI) of the pings it hears and
+//  sends a compact summary per link every 0.5 s to the board that started the
+//  radar; the app does the detection. Idea from Espressif esp-csi / ESPectre.
+// ======================================================================
+#define RADAR_LINKS 6
+#define RADAR_SC 52           // used subcarriers of the L-LTF
+struct RadarLink {
+  uint16_t id = 0;
+  uint8_t mac[6] = {0};
+  bool hasMac = false;
+  float ref[RADAR_SC];
+  bool refInit = false;
+  uint16_t n = 0;
+  float rs = 0, rs2 = 0, ws = 0, ws2 = 0;
+  float amp16[16] = {0};
+};
+RadarLink rlinks[RADAR_LINKS];
+bool radarOn = false;
+uint16_t radarCtrl = 0;
+int radarRate = 20;
+String radarIds;
+String radarErr;
+uint32_t radarUntil = 0, radarLastPing = 0, radarLastReport = 0;
+uint8_t radarMacs[RADAR_LINKS][6];
+volatile int radarMacN = 0;
+struct CsiItem { uint8_t mac[6]; int8_t rssi; uint8_t amp[RADAR_SC]; };
+QueueHandle_t csiQueue;
+
+void csiCallback(void *ctx, wifi_csi_info_t *info) {
+  if (!radarOn || !info || !info->buf || info->len < 128) return;
+  int idx = -1;
+  for (int i = 0; i < radarMacN; i++) if (!memcmp(radarMacs[i], info->mac, 6)) { idx = i; break; }
+  if (idx < 0) return;
+  CsiItem c;
+  memcpy(c.mac, info->mac, 6);
+  c.rssi = info->rx_ctrl.rssi;
+  const int8_t *b = info->buf;
+  int k = 0;
+  for (int sc = 1; sc < 64 && k < RADAR_SC; sc++) {
+    if (sc >= 27 && sc <= 37) continue;          // guard band
+    float im = b[2 * sc], re = b[2 * sc + 1];
+    float a = sqrtf(im * im + re * re);
+    c.amp[k++] = a > 255 ? 255 : (uint8_t)a;
+  }
+  xQueueSend(csiQueue, &c, 0);
+}
+
+void radarSetPeerRate(const uint8_t *mac, bool fast) {
+  if (!esp_now_is_peer_exist(mac)) {
+    esp_now_peer_info_t pi = {};
+    memcpy(pi.peer_addr, mac, 6);
+    pi.channel = 0;
+    pi.ifidx = WIFI_IF_STA;
+    esp_now_add_peer(&pi);
+  }
+  esp_now_rate_config_t rc = {};
+  // CSI needs OFDM packets; 1 Mbps 802.11b (the long-range default) has none
+  rc.phymode = fast ? WIFI_PHY_MODE_HT20 : WIFI_PHY_MODE_11B;
+  rc.rate = fast ? WIFI_PHY_RATE_MCS0_LGI : WIFI_PHY_RATE_1M_L;
+  esp_now_set_peer_rate_config(mac, &rc);
+}
+
+String radarStateJson() {
+  return "{\"t\":\"rstate\",\"on\":" + String(radarOn ? 1 : 0) + ",\"ids\":" + q(radarIds) + ",\"rate\":" +
+         String(radarRate) + ",\"ctrl\":" + q(hexId(radarCtrl)) + ",\"err\":" + q(radarErr) + ",\"me\":" + q(hexId(cfg.id)) + "}\n";
+}
+
+void radarStop() {
+  if (radarOn) {
+    esp_wifi_set_csi(false);
+    for (auto &l : rlinks) if (l.hasMac) radarSetPeerRate(l.mac, false);
+    uint8_t pr = cfg.wmode == 0 ? WIFI_PROTOCOL_11B : cfg.wmode == 1 ? (WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G)
+               : (WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+    esp_wifi_set_protocol(WIFI_IF_STA, pr);
+  }
+  radarOn = false;
+  radarMacN = 0;
+  for (auto &l : rlinks) l = RadarLink();
+}
+
+// body: on|ctrl|rate|id,id,...   or   off|ctrl
+void radarApply(const String &body) {
+  String b[4];
+  int n = splitBar(body, b, 4);
+  if (b[0] != "on" || n < 4) {
+    if (radarOn) { radarStop(); radarErr = ""; toAll(radarStateJson()); }
+    return;
+  }
+  String mine = hexId(cfg.id);
+  if (("," + b[3] + ",").indexOf("," + mine + ",") < 0) {   // not selected
+    if (radarOn) { radarStop(); toAll(radarStateJson()); }
+    return;
+  }
+  bool fresh = !radarOn || radarIds != b[3];
+  if (fresh) radarStop();
+  radarCtrl = parseId(b[1]);
+  radarRate = constrain(b[2].toInt(), 5, 50);
+  radarIds = b[3];
+  radarUntil = millis() + 10UL * 60 * 1000;   // auto off after 10 min without refresh
+  if (!fresh) return;
+
+  int li = 0, start = 0;
+  while (start < (int)b[3].length() && li < RADAR_LINKS) {
+    int c = b[3].indexOf(',', start);
+    String id = c < 0 ? b[3].substring(start) : b[3].substring(start, c);
+    start = c < 0 ? b[3].length() : c + 1;
+    uint16_t v = parseId(id);
+    if (v && v != cfg.id) rlinks[li++].id = v;
+  }
+  // radar needs 802.11n packets on the board-to-board side
+  esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+  wifi_csi_config_t cc = {};
+  cc.lltf_en = true;
+  cc.htltf_en = false;
+  cc.stbc_htltf2_en = false;
+  cc.ltf_merge_en = true;
+  cc.channel_filter_en = false;
+  cc.manu_scale = false;
+  cc.shift = 0;
+  esp_err_t e1 = esp_wifi_set_csi_config(&cc);
+  esp_err_t e2 = esp_wifi_set_csi_rx_cb(csiCallback, nullptr);
+  esp_err_t e3 = esp_wifi_set_csi(true);
+  radarErr = (e1 || e2 || e3) ? String("CSI not available in this build (") + esp_err_to_name(e1 ? e1 : e2 ? e2 : e3) + ")" : String("");
+  radarOn = true;
+  toAll(radarStateJson());
+}
+
+String radarJson(const String &body) {   // rx|tx|n|rssi10|rstd10|w1e4|j1e4|a0,..,a15
+  String b[8];
+  if (splitBar(body, b, 8) != 8) return "";
+  return "{\"t\":\"radar\",\"rx\":" + q(b[0]) + ",\"tx\":" + q(b[1]) + ",\"n\":" + b[2] + ",\"rssi\":" +
+         String(b[3].toInt() / 10.0, 1) + ",\"rstd\":" + String(b[4].toInt() / 10.0, 1) + ",\"w\":" +
+         String(b[5].toInt() / 10000.0, 4) + ",\"j\":" + String(b[6].toInt() / 10000.0, 4) + ",\"amp\":[" + b[7] + "]}\n";
+}
+
+void radarTask() {
+  if (!radarOn) return;
+  uint32_t now = millis();
+  if ((int32_t)(now - radarUntil) > 0) { radarStop(); radarErr = "timed out"; toAll(radarStateJson()); return; }
+
+  // learn MAC addresses of the selected boards (from their hellos)
+  int m = 0;
+  for (auto &l : rlinks) {
+    if (!l.id) continue;
+    if (!l.hasMac) {
+      Peer *p = findPeer(l.id, false);
+      if (p && p->hasMac) { memcpy(l.mac, p->mac, 6); l.hasMac = true; radarSetPeerRate(l.mac, true); }
+    }
+    if (l.hasMac && m < RADAR_LINKS) memcpy(radarMacs[m++], l.mac, 6);
+  }
+  radarMacN = m;
+
+  // pings
+  if (now - radarLastPing >= (uint32_t)(1000 / radarRate)) {
+    radarLastPing = now;
+    uint8_t ping[4] = {'R', 'P', (uint8_t)(cfg.id >> 8), (uint8_t)cfg.id};
+    for (auto &l : rlinks) if (l.hasMac) esp_now_send(l.mac, ping, 4);
+  }
+
+  // CSI -> features
+  CsiItem c;
+  while (xQueueReceive(csiQueue, &c, 0) == pdTRUE) {
+    RadarLink *L = nullptr;
+    for (auto &l : rlinks) if (l.hasMac && !memcmp(l.mac, c.mac, 6)) L = &l;
+    if (!L) continue;
+    float a[RADAR_SC], ma = 0, mr = 0;
+    for (int i = 0; i < RADAR_SC; i++) { a[i] = c.amp[i]; ma += a[i]; }
+    ma /= RADAR_SC;
+    if (!L->refInit) { memcpy(L->ref, a, sizeof(a)); L->refInit = true; }
+    for (int i = 0; i < RADAR_SC; i++) mr += L->ref[i];
+    mr /= RADAR_SC;
+    float sab = 0, saa = 0, sbb = 0;
+    for (int i = 0; i < RADAR_SC; i++) {
+      float da = a[i] - ma, db = L->ref[i] - mr;
+      sab += da * db; saa += da * da; sbb += db * db;
+    }
+    float corr = (saa > 0 && sbb > 0) ? sab / sqrtf(saa * sbb) : 1;
+    float w = constrain(1.0f - corr, 0.0f, 1.0f);   // "wander": how much the channel shape changed
+    for (int i = 0; i < RADAR_SC; i++) L->ref[i] = L->ref[i] * 0.95f + a[i] * 0.05f;
+    L->n++;
+    L->rs += c.rssi; L->rs2 += (float)c.rssi * c.rssi;
+    L->ws += w; L->ws2 += w * w;
+    for (int g = 0; g < 16; g++) {
+      int s0 = g * RADAR_SC / 16, s1 = (g + 1) * RADAR_SC / 16;
+      float sum = 0;
+      for (int i = s0; i < s1; i++) sum += a[i];
+      L->amp16[g] += sum / (s1 - s0);
+    }
+  }
+
+  // report every 0.5 s
+  if (now - radarLastReport >= 500) {
+    radarLastReport = now;
+    for (auto &l : rlinks) {
+      if (!l.id) continue;
+      float n = l.n ? l.n : 1;
+      float rm = l.rs / n, rsd = sqrtf(fmaxf(0, l.rs2 / n - rm * rm));
+      float wm = l.ws / n, wsd = sqrtf(fmaxf(0, l.ws2 / n - wm * wm));
+      String amps;
+      for (int g = 0; g < 16; g++) { if (g) amps += ","; amps += String((int)(l.amp16[g] / n)); }
+      String body = hexId(cfg.id) + "|" + hexId(l.id) + "|" + String(l.n) + "|" + String((int)(rm * 10)) + "|" +
+                    String((int)(rsd * 10)) + "|" + String((int)(wm * 10000)) + "|" + String((int)(wsd * 10000)) + "|" + amps;
+      if (radarCtrl == cfg.id) toAll(radarJson(body));
+      else sendNew('Y', radarCtrl, body);
+      l.n = 0; l.rs = l.rs2 = l.ws = l.ws2 = 0;
+      for (auto &v : l.amp16) v = 0;
+    }
+  }
 }
 
 // ======================================================================
@@ -929,6 +1151,7 @@ void linkTask() {
 //  Wi-Fi
 // ======================================================================
 void startWifi() {
+  radarStop();
   esp_now_deinit();
   for (auto &c : tcpCli) if (c) c.stop();
   udp.stop();
@@ -1050,6 +1273,23 @@ void handleCommand(int u, String line) {
       sendUser(u, "{\"t\":\"fsent\",\"fid\":" + q(a[1]) + ",\"i\":" + a[2] + ",\"n\":" + a[3] + ",\"to\":" +
                       q(hexId(dst)) + ",\"via\":\"" + via + "\"}\n");
     }
+  }
+  else if (cmd == "RADAR") {   // RADAR on <id,id,...> <rate>  |  RADAR off  |  RADAR state
+    String a = rest, ids, rate = "20";
+    int sp2 = rest.indexOf(' ');
+    if (sp2 > 0) {
+      a = rest.substring(0, sp2);
+      String r2 = rest.substring(sp2 + 1);
+      int sp3 = r2.indexOf(' ');
+      ids = sp3 > 0 ? r2.substring(0, sp3) : r2;
+      if (sp3 > 0) rate = r2.substring(sp3 + 1);
+    }
+    ids.toUpperCase();
+    if (a == "state") { sendUser(u, radarStateJson()); return; }
+    String body = (a == "on") ? "on|" + hexId(cfg.id) + "|" + rate + "|" + ids : "off|" + hexId(cfg.id);
+    sendNew('Z', 0, body);     // tell the other boards
+    radarApply(body);          // and this board
+    if (!radarOn) sendUser(u, radarStateJson());
   }
   else if (cmd == "RCMD") {   // RCMD <id> <passkey> <command>
     String a[3];
@@ -1290,6 +1530,7 @@ void setup() {
   delay(500);
   evQueue = xQueueCreate(8, sizeof(Ev));
   pktQueue = xQueueCreate(24, sizeof(Pkt));
+  csiQueue = xQueueCreate(16, sizeof(CsiItem));
   for (int i = 0; i < MAX_TCP; i++) tcpUser[i] = -1;
   loadSettings();
 
@@ -1358,6 +1599,7 @@ void loop() {
       n = udp.parsePacket();
     }
     linkTask();
+    radarTask();
   }
 
   // delayed actions (after replying to the other board)
