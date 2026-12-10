@@ -52,6 +52,10 @@ jobs:
           URL=https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index --additional-urls $URL
           arduino-cli core install esp32:esp32@3.3.13 --additional-urls $URL
+      - name: Show ESP32-C3 Bluetooth / CSI build options (core 3.3)
+        run: |
+          find ~/.arduino15/packages/esp32/tools -path "*esp32c3*" -name sdkconfig.h | head -3 | while read f; do
+            echo "== $f"; grep -E "CONFIG_BLUEDROID_ENABLED|CONFIG_BT_NIMBLE_ENABLED|CONFIG_BT_BLE_50_FEATURES_SUPPORTED|CONFIG_BT_BLE_42_FEATURES_SUPPORTED|CONFIG_ESP_WIFI_CSI_ENABLED" "$f" || true; done
       - name: Compile C3_Control
         run: |
           arduino-cli compile --fqbn esp32:esp32:makergo_c3_supermini:PartitionScheme=huge_app firmware/C3_Control
