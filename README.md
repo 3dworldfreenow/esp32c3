@@ -69,7 +69,12 @@ shape changed, "jitter") to the board you are connected to. The app compares it 
 
 - Put the boards 2-5 m apart, with the area to watch between them, at about chest height.
 - Press **Calibrate** with the room empty and still for 10 s, then set the sensitivity.
-- It detects movement and presence - it cannot show where a person is or what they look like.
+- It detects movement and presence - it cannot show what a person looks like.
+- **Room map**: drag the board dots to their real places; lines glow where movement crosses them and a
+  circle marks the likely spot (3+ boards give a useful map).
+- **Activity**: walking / small movement / empty; **fan or machine** running is learned as steady
+  background after a minute, so it does not keep the radar on MOTION. You can also ignore one link.
+- **Breathing (experimental)**: when the room is still, the app looks for a slow regular wave (6-30/min).
 - While the radar runs, board-to-board pings use 802.11n, so chat and files share the airtime.
 - The radar switches itself off after 10 minutes unless the app keeps it alive.
 
