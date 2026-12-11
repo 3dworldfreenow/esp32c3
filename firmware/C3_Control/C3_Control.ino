@@ -171,7 +171,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.11"
+#define FW_VERSION "3.12"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -643,7 +643,20 @@ String compactStatus() {
          ",\"wm\":" + String(cfg.wmode) + ",\"btx\":" + String(bleGetPower()) + ",\"u\":" +
          String(countKind(1) + countKind(2)) + ",\"temp\":" + String(temperatureRead(), 1) + ",\"heap\":" +
          String(ESP.getFreeHeap() / 1024) + ",\"up\":" + String(millis() / 1000) + ",\"fw\":\"" FW_VERSION "\"" +
-         ",\"bo\":" + String(brownoutFallback ? 1 : 0) + ",\"link\":" + String(cfg.link) + "}";
+         ",\"bo\":" + String(brownoutFallback ? 1 : 0) + ",\"link\":" + String(cfg.link) + ",\"rst\":\"" + String(resetWhy()) + "\"}";
+}
+
+const char *resetWhy() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "power on";
+    case ESP_RST_SW: return "restart";
+    case ESP_RST_PANIC: return "CRASH";
+    case ESP_RST_INT_WDT: case ESP_RST_TASK_WDT: case ESP_RST_WDT: return "FROZE (watchdog)";
+    case ESP_RST_BROWNOUT: return "POWER DIP";
+    case ESP_RST_USB: return "USB";
+    case ESP_RST_EXT: return "reset button";
+    default: return "other";
+  }
 }
 
 String statusJson(int u) {
@@ -668,7 +681,7 @@ String statusJson(int u) {
   j += ",\"web\":" + String(cfg.web ? 1 : 0);
   j += ",\"link\":" + String(cfg.link) + ",\"lrtx\":" + String(cfg.lrtx) + ",\"btlink\":" + String(btLinkReady() ? 1 : 0);
   j += ",\"bts\":" + String(btSent) + ",\"bth\":" + String(btHeard) + ",\"bscan\":" + String(btScanOn ? 1 : 0) + ",\"bany\":" + String(btAny) + ",\"blr\":" + String(btLr) + ",\"bfix\":" + String(btScanFix) + ",\"badv\":" + String(btAdvOn ? 1 : 0) + ",\"bafix\":" + String(btAdvFix) + ",\"berr\":\"" + String(btErr) + "\"";
-  j += ",\"bo\":" + String(brownoutFallback ? 1 : 0);
+  j += ",\"bo\":" + String(brownoutFallback ? 1 : 0) + ",\"rst\":\"" + String(resetWhy()) + "\"";
   j += ",\"relayed\":" + String(relayed) + ",\"rejected\":" + String(rejected);
   j += ",\"ens\":" + String(enSent) + ",\"enf\":" + String(enFail) + ",\"enh\":" + String(enHeard);
   j += ",\"users\":" + usersJson();
@@ -1929,7 +1942,7 @@ void setup() {
   for (int i = 0; i < MAX_TCP; i++) tcpUser[i] = -1;
   Serial.println("\n[boot] C3 Control " FW_VERSION);
   loadSettings();
-  Serial.printf("[boot] settings ok, board %s\n", hexId(cfg.id).c_str());
+  Serial.printf("[boot] settings ok, board %s, last restart: %s\n", hexId(cfg.id).c_str(), resetWhy());
 
   // High Wi-Fi power can brown out some SuperMini boards: fall back if that happened
   if (esp_reset_reason() == ESP_RST_BROWNOUT && cfg.wtx > 8.5) {

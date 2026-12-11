@@ -145,6 +145,7 @@ public class MainActivity extends Activity {
     String myBoard = "", myNick = "";
     JSONObject lastStatus;
     final Map<String, String> remoteInfo = new HashMap<>();
+    final Map<String, Long> remoteInfoAt = new HashMap<>();
     String chatTo = "0";
     final ArrayDeque<TextView> waitingSent = new ArrayDeque<>();
     final Map<Integer, TextView> bubbleByMid = new HashMap<>();
@@ -1123,6 +1124,7 @@ public class MainActivity extends Activity {
                 .append(" · BLE ").append(s.optInt("btx")).append(" dBm").append(s.optInt("blelr") == 1 ? " LR" : "")
                 .append("\nTemp ").append(s.optDouble("temp")).append(" °C · RAM ").append(s.optInt("heap"))
                 .append(" KB · up ").append(s.optLong("up") / 60).append(" min · fw ").append(s.optString("fw"))
+                .append(s.has("rst") ? "\nLast restart: " + s.optString("rst") : "")
                 .append("\nRelayed ").append(s.optLong("relayed")).append(" · rejected ").append(s.optLong("rejected"))
                 .append("\nLink mode: ").append(new String[]{"Auto", "BT Long Range", "ESP-NOW", "ESP-NOW LR"}[Math.max(0, Math.min(3, s.optInt("link")))])
                 .append(s.optInt("btlink") == 1 ? " · BT LR " + s.optInt("lrtx") + " dBm: sent " + s.optLong("bts") + " heard " + s.optLong("bth")
@@ -1156,7 +1158,12 @@ public class MainActivity extends Activity {
             d.append(" · ").append(p.optInt("h")).append(p.optInt("h") == 1 ? " hop" : " hops")
                     .append(" · ").append(p.optInt("u")).append(" phones · seen ").append(p.optInt("age")).append(" s ago");
             String extra = remoteInfo.get(id);
-            if (extra != null) d.append("\n").append(extra);
+            Long at = remoteInfoAt.get(id);
+            if (extra != null && at != null) {
+                long ago = (System.currentTimeMillis() - at) / 1000;
+                if (ago > 300) { remoteInfo.remove(id); remoteInfoAt.remove(id); }   // too old - tap Details again
+                else d.append("\nDetails from ").append(ago < 60 ? ago + " s" : ago / 60 + " min").append(" ago:\n").append(extra);
+            }
             LinearLayout btns = row(
                     pill("Details", CARD2, TXT, v -> remote(id, "GET")),
                     pill("Control", CARD2, TXT, v -> remoteControl(id, p.optString("nick"))),
@@ -1827,6 +1834,7 @@ public class MainActivity extends Activity {
                     } else txt = String.valueOf(body);
                     txt += "\n(" + o.optLong("ms") + " ms · " + pathTxt(o.optString("p")) + " · " + viaName(o.optString("via")) + rssiTxt(o) + ")";
                     remoteInfo.put(id, txt);
+                    remoteInfoAt.put(id, System.currentTimeMillis());
                     log("reply from " + id + ": " + txt.replace('\n', ' '));
                     renderBoards();
                     break;
@@ -1855,6 +1863,7 @@ public class MainActivity extends Activity {
         return "Wi-Fi " + (s.optInt("wifi") == 1 ? s.optDouble("wtx") + " dBm 802.11" + (wm >= 0 && wm < 3 ? modes[wm] : "?") + " ch " + s.optInt("ch") : "OFF")
                 + " · BLE " + s.optInt("btx") + " dBm\n" + s.optInt("u") + " phones · " + s.optDouble("temp") + " °C · RAM "
                 + s.optInt("heap") + " KB · up " + s.optLong("up") / 60 + " min · fw " + s.optString("fw")
+                + (s.has("rst") ? " · last restart: " + s.optString("rst") : "")
                 + (s.optInt("bo") == 1 ? "\n⚠ power dip - TX lowered" : "");
     }
 
