@@ -171,7 +171,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.10"
+#define FW_VERSION "3.11"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -1507,7 +1507,7 @@ void btLinkTask() {
   }
   if (btQC4 && now - btLastUpdate4 >= 70) {     // each frame stays on air ~3 advertising events
     BtFrame4 &b = btQ4[btQH4];
-    BLEAdvertisementData d;
+    BLEAdvertisementData d(255);   // extended payload: default is only 31 bytes
     d.setManufacturerData(0xC3C3, b.d, b.n);
     BLEAdvertising adv = BLE.getAdvertising();
     if (adv.setExtAdvertisementData(0, d)) {
@@ -1527,7 +1527,7 @@ void btLinkStart4() {
   adv.setExtTxPower(0, cfg.lrtx);                           // up to +20 dBm, chip picks nearest level
   adv.setExtInterval(0, 0x20, 0x30);                        // 20-30 ms
   adv.setExtSID(0, 1);
-  BLEAdvertisementData d;
+  BLEAdvertisementData d(255);
   const uint8_t idle[3] = {'C', '3', 0};
   d.setManufacturerData(0xC3C3, idle, sizeof(idle));
   adv.setExtAdvertisementData(0, d);
