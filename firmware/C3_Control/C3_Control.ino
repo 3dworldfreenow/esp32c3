@@ -171,7 +171,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.13"
+#define FW_VERSION "3.14"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -212,6 +212,7 @@ struct Settings {
   bool web;
   int link;      // 0 auto (all links), 1 Bluetooth Long Range, 2 ESP-NOW, 3 ESP-NOW LR
   int lrtx;      // Bluetooth Long Range power for the board link, dBm
+  bool far;      // Far mode: Bluetooth Long Range only, Wi-Fi off, listen ~95% of the time
 } cfg;
 bool brownoutFallback = false;
 
@@ -366,6 +367,8 @@ void loadSettings() {
   cfg.web    = prefs.getBool("web", false);
   cfg.link   = prefs.getInt("link", 0);         // auto: listen on every link, use the best one
   cfg.lrtx   = prefs.getInt("lrtx", 20);        // max Bluetooth power for the long-range board link
+  cfg.far    = prefs.getBool("far", false);
+  if (cfg.far) { cfg.wifiOn = false; cfg.link = 1; }   // runtime only: turning Far mode off brings the saved values back
   if (!cfg.ssid.length()) cfg.ssid = "C3-" + hexId(cfg.id);
   if (!cfg.name.length()) cfg.name = "C3-" + hexId(cfg.id);
   if (!cfg.nick.length()) cfg.nick = hexId(cfg.id);
@@ -679,7 +682,7 @@ String statusJson(int u) {
   j += ",\"key\":" + String(cfg.key);
   j += ",\"netdef\":" + String(cfg.netkey == DEFAULT_NETKEY ? 1 : 0);
   j += ",\"web\":" + String(cfg.web ? 1 : 0);
-  j += ",\"link\":" + String(cfg.link) + ",\"lrtx\":" + String(cfg.lrtx) + ",\"btlink\":" + String(btLinkReady() ? 1 : 0);
+  j += ",\"far\":" + String(cfg.far ? 1 : 0) + ",\"link\":" + String(cfg.link) + ",\"lrtx\":" + String(cfg.lrtx) + ",\"btlink\":" + String(btLinkReady() ? 1 : 0);
   j += ",\"bts\":" + String(btSent) + ",\"bth\":" + String(btHeard) + ",\"bscan\":" + String(btScanOn ? 1 : 0) + ",\"bany\":" + String(btAny) + ",\"blr\":" + String(btLr) + ",\"bfix\":" + String(btScanFix) + ",\"badv\":" + String(btAdvOn ? 1 : 0) + ",\"bafix\":" + String(btAdvFix) + ",\"berr\":\"" + String(btErr) + "\"";
   j += ",\"bo\":" + String(brownoutFallback ? 1 : 0) + ",\"rst\":\"" + String(resetWhy()) + "\"";
   j += ",\"relayed\":" + String(relayed) + ",\"rejected\":" + String(rejected);
@@ -771,6 +774,11 @@ String applySetting(const String &key, const String &val) {
     if (v < 0 || v > 3) return "link must be 0 auto, 1 BT long range, 2 ESP-NOW, 3 ESP-NOW LR";
     cfg.link = v; prefs.putInt("link", v);
     startWifi();
+  }
+  else if (key == "far") {
+    bool v = val.toInt() != 0;
+    prefs.putBool("far", v);
+    deferredRestart = true; deferredAt = millis();   // restart so every radio setting is clean
   }
   else if (key == "lrtx") {
     int v = val.toInt();
@@ -1475,14 +1483,15 @@ bool btScanStart4() {
   scan.setWindow(15);
   // Coded (S8) gets most of the listening time. Both windows together stay
   // below the interval so the controller accepts it and Wi-Fi keeps air time.
+  // Far mode: Wi-Fi is off, so S8 listening takes ~90% of the time.
   BLEScan::ExtScanConfig coded;
   coded.phy = BLEPhy::PHY_Coded;
   coded.interval = 100;
-  coded.window = 60;
+  coded.window = cfg.far ? 90 : 60;
   BLEScan::ExtScanConfig uncoded;
   uncoded.phy = BLEPhy::PHY_1M;
   uncoded.interval = 100;
-  uncoded.window = 15;
+  uncoded.window = cfg.far ? 5 : 15;
   BTStatus st = scan.startExtended(0, &coded, &uncoded);
   if (!st) {
     Serial.printf("[bt] Long Range listen FAILED: %s - trying plain scan\n", st.toString());
@@ -1518,7 +1527,7 @@ void btLinkTask() {
       lastFresh = now;
     }
   }
-  if (btQC4 && now - btLastUpdate4 >= 70) {     // each frame stays on air ~3 advertising events
+  if (btQC4 && now - btLastUpdate4 >= (cfg.far ? 150u : 70u)) {   // each frame stays on air ~3 (Far mode ~6) advertising events
     BtFrame4 &b = btQ4[btQH4];
     BLEAdvertisementData d(255);   // extended payload: default is only 31 bytes
     d.setManufacturerData(0xC3C3, b.d, b.n);
@@ -1946,6 +1955,7 @@ void setup() {
   Serial.println("\n[boot] C3 Control " FW_VERSION);
   loadSettings();
   Serial.printf("[boot] settings ok, board %s, last restart: %s\n", hexId(cfg.id).c_str(), resetWhy());
+  if (cfg.far) Serial.println("[boot] FAR MODE: Bluetooth Long Range only, Wi-Fi off");
 
   // High Wi-Fi power can brown out some SuperMini boards: fall back if that happened
   if (esp_reset_reason() == ESP_RST_BROWNOUT && cfg.wtx > 8.5) {

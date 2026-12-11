@@ -470,6 +470,13 @@ public class MainActivity extends Activity {
                 pill("BT LR power ALL", CARD2, TXT, v -> new AlertDialog.Builder(this).setTitle("BT Long Range power - all boards")
                         .setItems(new String[]{"9 dBm", "15 dBm", "20 dBm (max)"}, (d, i) -> setOnAll("lrtx", new String[]{"9", "15", "20"}[i])).show())));
         g.addView(text("BT LR power above 9 dBm needs a good 5 V supply; changes apply after Restart.", 12, false, DIM));
+        g.addView(text("🛰 Far mode: for the longest distance. Bluetooth Long Range only, Wi-Fi off (no ESP-NOW, hotspot or radar), "
+                + "boards listen for S8 ~90% of the time and send every message ~6 times. Boards restart. Connect by Bluetooth.", 12, false, DIM));
+        g.addView(row(
+                pill("Far mode ON (all)", BLUE, Color.WHITE, v -> confirm("Turn on Far mode on all boards? Wi-Fi turns off and boards restart.",
+                        () -> setOnAll("far", "1"))),
+                pill("Far mode OFF (all)", CARD2, TXT, v -> confirm("Turn off Far mode on all boards? Boards restart with Wi-Fi back on.",
+                        () -> setOnAll("far", "0")))));
 
         g = group(s, "🔵  This board - Bluetooth & identity");
         g.addView(row(
@@ -1126,7 +1133,7 @@ public class MainActivity extends Activity {
                 .append(" KB · up ").append(s.optLong("up") / 60).append(" min · fw ").append(s.optString("fw"))
                 .append(s.has("rst") ? "\nLast restart: " + s.optString("rst") : "")
                 .append("\nRelayed ").append(s.optLong("relayed")).append(" · rejected ").append(s.optLong("rejected"))
-                .append("\nLink mode: ").append(new String[]{"Auto", "BT Long Range", "ESP-NOW", "ESP-NOW LR"}[Math.max(0, Math.min(3, s.optInt("link")))])
+                .append("\nLink mode: ").append(s.optInt("far") == 1 ? "🛰 FAR MODE (BT LR only, Wi-Fi off)" : new String[]{"Auto", "BT Long Range", "ESP-NOW", "ESP-NOW LR"}[Math.max(0, Math.min(3, s.optInt("link")))])
                 .append(s.optInt("btlink") == 1 ? " · BT LR " + s.optInt("lrtx") + " dBm: sent " + s.optLong("bts") + " heard " + s.optLong("bth")
                         + (s.has("bscan") ? "\nBT send " + (s.optInt("badv") == 1 ? "on" : "OFF") + " · listen " + (s.optInt("bscan") == 1 ? "on" : "OFF") + " · any BLE " + s.optLong("bany") + " · LR " + s.optLong("blr") + (s.optString("berr").isEmpty() ? "" : " · " + s.optString("berr")) : "") : " · BT LR off")
                 .append("\nESP-NOW radio: sent ").append(s.optLong("ens")).append(" · failed ").append(s.optLong("enf"))
