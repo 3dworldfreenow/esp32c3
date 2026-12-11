@@ -35,6 +35,7 @@
 #include <esp_arduino_version.h>
 #if ESP_ARDUINO_VERSION_MAJOR >= 4
 #define C3_BLE4 1
+#include "host/ble_gap.h"   // ble_gap_ext_adv_active()
 #include <BLE.h>            // Arduino core 4.x Bluetooth library
 #else
 #define C3_BLE4 0
@@ -1436,9 +1437,6 @@ void bleRequestPhy(uint16_t conn, int phy) { bleServer.setPhy(conn, (BLEPhy)phy,
 //  Phones keep the normal advertising (reserved legacy set). Extended set 0
 //  sends our encrypted frames on Coded PHY; every board scans Coded PHY.
 // ---------------------------------------------------------------------------
-extern "C" {
-  int ble_gap_ext_adv_active(uint8_t instance);
-}
 static bool btLinkOn4 = false;
 static uint32_t btLastUpdate4 = 0;
 struct BtFrame4 { uint8_t d[238]; uint8_t n; };
