@@ -1436,7 +1436,9 @@ void bleRequestPhy(uint16_t conn, int phy) { bleServer.setPhy(conn, (BLEPhy)phy,
 //  Phones keep the normal advertising (reserved legacy set). Extended set 0
 //  sends our encrypted frames on Coded PHY; every board scans Coded PHY.
 // ---------------------------------------------------------------------------
-extern "C" int ble_gap_ext_adv_active(uint8_t instance);
+extern "C" {
+  int ble_gap_ext_adv_active(uint8_t instance);
+}
 static bool btLinkOn4 = false;
 static uint32_t btLastUpdate4 = 0;
 struct BtFrame4 { uint8_t d[238]; uint8_t n; };
