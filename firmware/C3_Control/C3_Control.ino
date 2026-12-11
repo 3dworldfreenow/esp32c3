@@ -171,7 +171,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.12"
+#define FW_VERSION "3.13"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -1907,7 +1907,10 @@ void handleBleEvent(const Ev &e) {
     int u = bleUser(e.conn);
     if (u >= 0) users[u].mtu = e.mtu;
   } else if (e.kind == 4) {   // paired: now it is safe to ask for Long Range
-    if (cfg.bleLr) { phyConn = e.conn; phyAt = millis(); }
+    // While the board-to-board Long Range link is running, keep phones on the
+    // normal (fast, short-packet) PHY: Coded packets to the phone are 8x longer
+    // and collide with the board link, which made phones drop (status 8).
+    if (cfg.bleLr && !btLinkReady()) { phyConn = e.conn; phyAt = millis(); }
   } else {
     handleCommand(bleUser(e.conn), String(e.text));
   }

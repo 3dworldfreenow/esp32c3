@@ -1406,11 +1406,20 @@ public class MainActivity extends Activity {
         return best;
     }
 
+    String lastBoard = null;
+
     final Runnable pickNearest = () -> {
         pickScheduled = false;
         if (gatt != null) return;
         int[] r = new int[1];
         String a = bestOther(r);
+        // After a drop, go back to the board we were on unless another one is clearly closer
+        if (lastBoard != null && switchTo == null) {
+            int[] lv = null;
+            synchronized (seen) { lv = seen.get(lastBoard); }
+            int now = (int) (System.currentTimeMillis() / 1000);
+            if (lv != null && now - lv[1] <= 30 && (a == null || r[0] < lv[0] + 10)) { a = lastBoard; r[0] = lv[0]; }
+        }
         if (a == null) return;
         ui.removeCallbacks(scanTimeout);
         if (!cAuto.isChecked()) stopScan();
@@ -1709,9 +1718,13 @@ public class MainActivity extends Activity {
             g.readPhy();
             send("NAME " + myName());
             send("GET");
+            lastBoard = device.getAddress();
+            // Phone Long Range only when the phone is far from its board. Near the
+            // board the normal PHY is faster and does not clash with the boards'
+            // own Long Range link.
             if (cLr.isChecked() && adapter.isLeCodedPhySupported()) {
-                ui.postDelayed(() -> { if (gatt != null) gatt.setPreferredPhy(BluetoothDevice.PHY_LE_CODED_MASK,
-                        BluetoothDevice.PHY_LE_CODED_MASK, BluetoothDevice.PHY_OPTION_S8); }, 1500);
+                ui.postDelayed(() -> { if (gatt != null && rssi < -80) gatt.setPreferredPhy(BluetoothDevice.PHY_LE_CODED_MASK,
+                        BluetoothDevice.PHY_LE_CODED_MASK, BluetoothDevice.PHY_OPTION_S8); }, 4000);
             }
             showLink();
         }
