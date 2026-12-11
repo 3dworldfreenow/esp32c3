@@ -170,7 +170,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.9"
+#define FW_VERSION "3.10"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -292,7 +292,9 @@ bool btLinkQueue(const uint8_t *frame, size_t n);
 void btLinkTask();
 volatile uint32_t btSent = 0, btHeard = 0;
 volatile uint32_t btAny = 0, btLr = 0, btScanFix = 0;   // scan health: any BLE seen, any Long Range seen, scan restarts
-volatile bool btScanOn = false;
+volatile bool btScanOn = false, btAdvOn = false;
+volatile uint32_t btAdvFix = 0;
+char btErr[48] = "";
 void radarApply(const String &body);
 String radarJson(const String &body);
 uint16_t phyConn = 0xFFFF;
@@ -664,7 +666,7 @@ String statusJson(int u) {
   j += ",\"netdef\":" + String(cfg.netkey == DEFAULT_NETKEY ? 1 : 0);
   j += ",\"web\":" + String(cfg.web ? 1 : 0);
   j += ",\"link\":" + String(cfg.link) + ",\"lrtx\":" + String(cfg.lrtx) + ",\"btlink\":" + String(btLinkReady() ? 1 : 0);
-  j += ",\"bts\":" + String(btSent) + ",\"bth\":" + String(btHeard) + ",\"bscan\":" + String(btScanOn ? 1 : 0) + ",\"bany\":" + String(btAny) + ",\"blr\":" + String(btLr) + ",\"bfix\":" + String(btScanFix);
+  j += ",\"bts\":" + String(btSent) + ",\"bth\":" + String(btHeard) + ",\"bscan\":" + String(btScanOn ? 1 : 0) + ",\"bany\":" + String(btAny) + ",\"blr\":" + String(btLr) + ",\"bfix\":" + String(btScanFix) + ",\"badv\":" + String(btAdvOn ? 1 : 0) + ",\"bafix\":" + String(btAdvFix) + ",\"berr\":\"" + String(btErr) + "\"";
   j += ",\"bo\":" + String(brownoutFallback ? 1 : 0);
   j += ",\"relayed\":" + String(relayed) + ",\"rejected\":" + String(rejected);
   j += ",\"ens\":" + String(enSent) + ",\"enf\":" + String(enFail) + ",\"enh\":" + String(enHeard);
@@ -1434,6 +1436,7 @@ void bleRequestPhy(uint16_t conn, int phy) { bleServer.setPhy(conn, (BLEPhy)phy,
 //  Phones keep the normal advertising (reserved legacy set). Extended set 0
 //  sends our encrypted frames on Coded PHY; every board scans Coded PHY.
 // ---------------------------------------------------------------------------
+extern "C" int ble_gap_ext_adv_active(uint8_t instance);
 static bool btLinkOn4 = false;
 static uint32_t btLastUpdate4 = 0;
 struct BtFrame4 { uint8_t d[238]; uint8_t n; };
@@ -1474,6 +1477,7 @@ bool btScanStart4() {
   }
   if (!st) Serial.printf("[bt] Long Range listen FAILED again: %s\n", st.toString());
   btScanOn = (bool)st;
+  if (!st) snprintf(btErr, sizeof(btErr), "listen: %s", st.toString());
   return btScanOn;
 }
 
@@ -1485,6 +1489,14 @@ void btLinkTask() {
   static uint32_t lastChk = 0, lastFresh = 0;
   if (now - lastChk > 5000) {
     lastChk = now;
+    btAdvOn = ble_gap_ext_adv_active(0);
+    if (!btAdvOn) {   // Long Range sending stopped - start it again
+      btAdvFix++;
+      BTStatus a = BLE.getAdvertising().startExtended(0);
+      btAdvOn = ble_gap_ext_adv_active(0);
+      Serial.printf("[bt] Long Range sending had stopped - restart %s\n", a ? "OK" : a.toString());
+      if (!a) snprintf(btErr, sizeof(btErr), "send: %s", a.toString());
+    }
     BLEScan scan = BLE.getScan();
     bool running = scan.isScanning();
     if (!running || now - lastFresh > 60000) {
@@ -1520,7 +1532,14 @@ void btLinkStart4() {
   d.setManufacturerData(0xC3C3, idle, sizeof(idle));
   adv.setExtAdvertisementData(0, d);
   BTStatus st = adv.startExtended(0);
-  if (!st) { Serial.printf("[boot] BT LR board link could not start: %s\n", st.toString()); return; }
+  if (!st) {   // some chips refuse the power level - retry with the default
+    Serial.printf("[boot] BT LR send at %d dBm failed: %s - retrying\n", cfg.lrtx, st.toString());
+    adv.setExtTxPower(0, 127);
+    adv.setExtAdvertisementData(0, d);
+    st = adv.startExtended(0);
+  }
+  btAdvOn = ble_gap_ext_adv_active(0);
+  if (!st) { snprintf(btErr, sizeof(btErr), "send: %s", st.toString()); Serial.printf("[boot] BT LR board link could not start: %s\n", st.toString()); }
 
   BLEScan scan = BLE.getScan();
   scan.setActiveScan(false);
@@ -1938,6 +1957,7 @@ void radioReport() {
   esp_wifi_get_channel(&ch, &sc);
   int peersSeen = 0;
   for (auto &p : peers) if (p.id && peerVia(p) != "lost") peersSeen++;
+  Serial.printf("[radio] BT send %s (restarts %lu) %s\n", btAdvOn ? "on" : "OFF", (unsigned long)btAdvFix, btErr);
   Serial.printf("[radio] BT listen %s | any BLE seen %lu | Long Range seen %lu | listen restarts %lu\n",
                 btScanOn ? "on" : "OFF", (unsigned long)btAny, (unsigned long)btLr, (unsigned long)btScanFix);
   Serial.printf("[radio] board %s ch %u link %d | BT-LR sent %lu heard %lu | ESP-NOW sent %lu failed %lu (%s) heard %lu | rejected %lu | boards seen %d | phones %d BT %d Wi-Fi | heap %u KB\n",

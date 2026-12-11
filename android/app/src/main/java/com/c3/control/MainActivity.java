@@ -1126,7 +1126,7 @@ public class MainActivity extends Activity {
                 .append("\nRelayed ").append(s.optLong("relayed")).append(" · rejected ").append(s.optLong("rejected"))
                 .append("\nLink mode: ").append(new String[]{"Auto", "BT Long Range", "ESP-NOW", "ESP-NOW LR"}[Math.max(0, Math.min(3, s.optInt("link")))])
                 .append(s.optInt("btlink") == 1 ? " · BT LR " + s.optInt("lrtx") + " dBm: sent " + s.optLong("bts") + " heard " + s.optLong("bth")
-                        + (s.has("bscan") ? " · BT listen " + (s.optInt("bscan") == 1 ? "on" : "OFF") + ", any BLE " + s.optLong("bany") + ", LR " + s.optLong("blr") : "") : " · BT LR off")
+                        + (s.has("bscan") ? "\nBT send " + (s.optInt("badv") == 1 ? "on" : "OFF") + " · listen " + (s.optInt("bscan") == 1 ? "on" : "OFF") + " · any BLE " + s.optLong("bany") + " · LR " + s.optLong("blr") + (s.optString("berr").isEmpty() ? "" : " · " + s.optString("berr")) : "") : " · BT LR off")
                 .append("\nESP-NOW radio: sent ").append(s.optLong("ens")).append(" · failed ").append(s.optLong("enf"))
                 .append(" · heard ").append(s.optLong("enh"))
                 .append(s.has("ens") && s.optLong("enh") == 0 && s.optLong("up") > 20 ? "  ⚠ hearing no other board" : "");
