@@ -171,7 +171,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.14"
+#define FW_VERSION "3.15"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -241,6 +241,7 @@ struct Peer {
   IPAddress ip;
   uint8_t mac[6] = {0};    // for ESP-NOW unicast (radio-level resend)
   uint32_t btSeen = 0;     // heard over Bluetooth Long Range
+  uint32_t enSeen = 0;     // heard over ESP-NOW (not Wi-Fi/UDP)
   int btRssi = 0;
   bool hasMac = false;
   String via = "lost";
@@ -483,7 +484,11 @@ String peersJson() {
     first = false;
     j += "{\"id\":" + q(hexId(p.id)) + ",\"nick\":" + q(p.nick) + ",\"via\":\"" + peerVia(p) + "\",\"rssi\":" +
          String(peerRssi(p)) + ",\"h\":" + String(p.hops) + ",\"u\":" + String(p.users) + ",\"age\":" +
-         String((millis() - p.lastSeen) / 1000) + "}";
+         String((millis() - p.lastSeen) / 1000) +
+         // per-link state: 0 = not heard in the last few seconds, else signal in dBm (wf: 1 = Wi-Fi link up)
+         ",\"wf\":" + String(wifiLinkUp(p) ? 1 : 0) +
+         ",\"en\":" + String(p.enSeen && millis() - p.enSeen < NEIGH_TIMEOUT ? p.rssi : 0) +
+         ",\"bt\":" + String(btNeighbor(p) ? p.btRssi : 0) + "}";
   }
   return j + "]";
 }
@@ -797,6 +802,7 @@ String remoteCommand(const String &line) {
   if (sp > 0) { cmd = line.substring(0, sp); rest = line.substring(sp + 1); }
   cmd.toUpperCase();
   if (cmd == "GET") return compactStatus();
+  if (cmd == "PING") return "{\"ok\":1,\"msg\":\"pong\"}";
   if (cmd == "RESTART") { deferredRestart = true; deferredAt = millis(); return "{\"ok\":1,\"msg\":\"restarting\"}"; }
   if (cmd == "SET") {
     int sp2 = rest.indexOf(' ');
@@ -855,6 +861,7 @@ void processRaw(const uint8_t *data, int len, const char *via, int rssi, IPAddre
     if (isWifi) { p->ip = ip; p->udpSeen = millis(); }
     else {
       p->rssi = rssi;
+      p->enSeen = millis();
       if (mac && (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5])) { memcpy(p->mac, mac, 6); p->hasMac = true; }
     }
   } else if (!isNeighbor(*p) && !btNeighbor(*p)) {

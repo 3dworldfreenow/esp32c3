@@ -1148,6 +1148,10 @@ public class MainActivity extends Activity {
         }
         if (s.optInt("bo") == 1) me.append("\n⚠ Power dip reset - Wi-Fi TX lowered to 8.5 dBm");
         if (s.optInt("netdef") == 1) me.append("\n⚠ Default network key - change it in Settings");
+        boolean far = s.optInt("far") == 1, wifiOn = s.optInt("wifi") == 1 && !far;
+        int lm = s.optInt("link");
+        me.insert(0, "Radios: " + linkDot("BT LR", 0, s.optInt("btlink") == 1) + "   "
+                + linkDot("ESP-NOW", 0, wifiOn && lm != 1) + "   " + linkDot("Wi-Fi", 0, wifiOn) + "\n");
         boardsList.addView(card("● " + boardLabel(myBoard, myNick) + "   your board", GREEN, me.toString(), null));
 
         JSONArray pa = s.optJSONArray("peers");
@@ -1164,6 +1168,11 @@ public class MainActivity extends Activity {
             if (!via.equals("lost") && p.optInt("rssi") != 0) d.append(" ").append(p.optInt("rssi")).append(" dBm");
             d.append(" · ").append(p.optInt("h")).append(p.optInt("h") == 1 ? " hop" : " hops")
                     .append(" · ").append(p.optInt("u")).append(" phones · seen ").append(p.optInt("age")).append(" s ago");
+            if (p.has("bt")) {   // which links hear this board right now
+                d.append("\n").append(linkDot("BT LR", p.optInt("bt"), p.optInt("bt") != 0))
+                        .append("   ").append(linkDot("ESP-NOW", p.optInt("en"), p.optInt("en") != 0))
+                        .append("   ").append(linkDot("Wi-Fi", 0, p.optInt("wf") == 1));
+            }
             String extra = remoteInfo.get(id);
             Long at = remoteInfoAt.get(id);
             if (extra != null && at != null) {
@@ -1172,11 +1181,16 @@ public class MainActivity extends Activity {
                 else d.append("\nDetails from ").append(ago < 60 ? ago + " s" : ago / 60 + " min").append(" ago:\n").append(extra);
             }
             LinearLayout btns = row(
-                    pill("Details", CARD2, TXT, v -> remote(id, "GET")),
+                    pill("Ping", CARD2, GREEN, v -> { toast("Ping " + id + " ..."); remote(id, "PING"); }),
+                    pill("Info", CARD2, TXT, v -> remote(id, "GET")),
                     pill("Control", CARD2, TXT, v -> remoteControl(id, p.optString("nick"))),
                     pill("Chat", BLUE, Color.WHITE, v -> { chatTo = id; prefs.edit().putString("to", id).apply(); updateToButton(); showPage(0); }));
             boardsList.addView(card("● " + boardLabel(id, p.optString("nick")), dot, d.toString(), btns));
         }
+    }
+
+    String linkDot(String name, int rssi, boolean on) {
+        return (on ? "🟢 " : "⚪ ") + name + (on && rssi != 0 ? " " + rssi : on ? " on" : " off");
     }
 
     LinearLayout card(String title, int dotColor, String body, View extra) {
