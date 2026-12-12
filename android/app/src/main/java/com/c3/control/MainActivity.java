@@ -1168,7 +1168,8 @@ public class MainActivity extends Activity {
             if (!via.equals("lost") && p.optInt("rssi") != 0) d.append(" ").append(p.optInt("rssi")).append(" dBm");
             d.append(" · ").append(p.optInt("h")).append(p.optInt("h") == 1 ? " hop" : " hops")
                     .append(" · ").append(p.optInt("u")).append(" phones · seen ").append(p.optInt("age")).append(" s ago");
-            if (p.has("bt")) {   // which links hear this board right now
+            JSONArray lk = p.optJSONArray("lk");
+            if (lk == null && p.has("bt")) {   // older firmware: simple lights
                 d.append("\n").append(linkDot("BT LR", p.optInt("bt"), p.optInt("bt") != 0))
                         .append("   ").append(linkDot("ESP-NOW", p.optInt("en"), p.optInt("en") != 0))
                         .append("   ").append(linkDot("Wi-Fi", 0, p.optInt("wf") == 1));
@@ -1185,9 +1186,48 @@ public class MainActivity extends Activity {
                     pill("Info", CARD2, TXT, v -> remote(id, "GET")),
                     pill("Control", CARD2, TXT, v -> remoteControl(id, p.optString("nick"))),
                     pill("Chat", BLUE, Color.WHITE, v -> { chatTo = id; prefs.edit().putString("to", id).apply(); updateToButton(); showPage(0); }));
-            boardsList.addView(card("● " + boardLabel(id, p.optString("nick")), dot, d.toString(), btns));
+            LinearLayout cardV = card("● " + boardLabel(id, p.optString("nick")), dot, d.toString(), btns);
+            if (lk != null) cardV.addView(linkPanel(id, lk), 2);   // per-link status + ping, above the buttons
+            boardsList.addView(cardV);
         }
     }
+
+    static final String[] LK_CODE = {"bt", "en", "lr", "wf"};
+    static final String[] LK_NAME = {"BT Long Range", "ESP-NOW", "ESP-NOW LR", "Wi-Fi"};
+    final Map<String, String> lpingRes = new HashMap<>();
+
+    // one row per link: live state from the boards' beacons + last ping result over exactly that link
+    LinearLayout linkPanel(String id, JSONArray lk) {
+        LinearLayout box = vbox();
+        box.setBackground(round(CARD2, 12));
+        box.setPadding(dp(10), dp(6), dp(6), dp(6));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, -2);
+        blp.setMargins(0, dp(8), 0, dp(4));
+        box.setLayoutParams(blp);
+        for (int i = 0; i < 4; i++) {
+            int v = lk.optInt(i);
+            boolean on = v != 0;
+            String state = on ? (v == -1 || i == 3 ? "on" : v + " dBm") : "not heard";
+            String res = lpingRes.get(id + "|" + LK_CODE[i]);
+            TextView tv = text((on ? "🟢 " : "⚪ ") + LK_NAME[i] + " · " + state + (res != null ? "\n    ping: " + res : ""),
+                    13, false, on ? TXT : DIM);
+            final String code = LK_CODE[i];
+            Button b = pill("Ping", on ? BLUE : CARD, on ? Color.WHITE : DIM, v2 -> {
+                if (!connected()) { toast("Not connected"); return; }
+                String key = id + "|" + code;
+                lpingRes.put(key, "…");
+                send("LPING " + id + " " + code);
+                renderBoardsAgain();
+                ui.postDelayed(() -> { if ("…".equals(lpingRes.get(key))) { lpingRes.put(key, "✗ no answer in 6 s"); renderBoardsAgain(); } }, 6000);
+            });
+            LinearLayout r = row(tv, b);
+            ((LinearLayout.LayoutParams) tv.getLayoutParams()).weight = 3f;
+            box.addView(r);
+        }
+        return box;
+    }
+
+    void renderBoardsAgain() { renderBoards(); }
 
     String linkDot(String name, int rssi, boolean on) {
         return (on ? "🟢 " : "⚪ ") + name + (on && rssi != 0 ? " " + rssi : on ? " on" : " off");
@@ -1851,6 +1891,16 @@ public class MainActivity extends Activity {
                     String s = "Board " + boardLabel(o.optString("peer"), o.optString("fn")) + ": " + viaName(o.optString("via")) + rssiTxt(o);
                     bubble(s, null, false, true);
                     log(s);
+                    break;
+                }
+                case "lping": {
+                    String id = o.optString("id"), code = o.optString("link");
+                    long ms = o.optLong("ms");
+                    String r = ms < 0 ? "✗ " + o.optString("err", "no answer")
+                            : "✓ " + ms + " ms" + (o.optInt("rssi") != 0 ? " · here " + o.optInt("rssi") + " / there " + o.optInt("rr") + " dBm" : "");
+                    lpingRes.put(id + "|" + code, r);
+                    log("Ping " + id + " over " + code + ": " + r);
+                    renderBoardsAgain();
                     break;
                 }
                 case "remote": {

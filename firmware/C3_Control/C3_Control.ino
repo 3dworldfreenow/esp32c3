@@ -171,7 +171,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.15"
+#define FW_VERSION "3.16"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -193,6 +193,7 @@ Preferences prefs;
 WebServer web(80);
 WiFiServer tcpSrv(APP_PORT);
 WiFiUDP udp;
+bool wifiStarted = false, espNowStarted = false;
 c3::Keys keys;
 
 // ---------------- settings ----------------
@@ -242,6 +243,8 @@ struct Peer {
   uint8_t mac[6] = {0};    // for ESP-NOW unicast (radio-level resend)
   uint32_t btSeen = 0;     // heard over Bluetooth Long Range
   uint32_t enSeen = 0;     // heard over ESP-NOW (not Wi-Fi/UDP)
+  uint32_t lkSeen[5] = {0};   // per-link probes: 1 BT LR, 2 ESP-NOW, 3 ESP-NOW LR, 4 Wi-Fi
+  int lkRssi[5] = {0};
   int btRssi = 0;
   bool hasMac = false;
   String via = "lost";
@@ -475,6 +478,18 @@ int peerRssi(const Peer &p) {
   return btNeighbor(p) ? p.btRssi : 0;
 }
 
+// per-link probe state for the app: [BT LR, ESP-NOW, ESP-NOW LR, Wi-Fi] = dBm heard in the last 10 s, 0 = not heard
+String lkJson(const Peer &p) {
+  String j;
+  for (int i = 1; i < 5; i++) {
+    bool on = p.lkSeen[i] && millis() - p.lkSeen[i] < 10000;
+    int v = on ? (p.lkRssi[i] ? p.lkRssi[i] : -1) : 0;
+    if (i > 1) j += ",";
+    j += String(v);
+  }
+  return j;
+}
+
 String peersJson() {
   String j = "[";
   bool first = true;
@@ -488,7 +503,8 @@ String peersJson() {
          // per-link state: 0 = not heard in the last few seconds, else signal in dBm (wf: 1 = Wi-Fi link up)
          ",\"wf\":" + String(wifiLinkUp(p) ? 1 : 0) +
          ",\"en\":" + String(p.enSeen && millis() - p.enSeen < NEIGH_TIMEOUT ? p.rssi : 0) +
-         ",\"bt\":" + String(btNeighbor(p) ? p.btRssi : 0) + "}";
+         ",\"bt\":" + String(btNeighbor(p) ? p.btRssi : 0) +
+         ",\"lk\":[" + lkJson(p) + "]}";
   }
   return j + "]";
 }
@@ -552,8 +568,19 @@ esp_err_t espNowSendRetry(const uint8_t *mac, const uint8_t *data, size_t n) {
 
 // Send a frame; uses the near Wi-Fi link when dst is a direct Wi-Fi neighbour,
 // ESP-NOW unicast (with automatic resend) when dst is a direct ESP-NOW neighbour, else broadcast.
+// Link test: force one frame over one link (1 BT LR, 2 ESP-NOW, 3 ESP-NOW LR, 4 Wi-Fi), 0 = normal choice
+int forceLink = 0;
+const char *LINK_CODE[5] = {"", "bt", "en", "lr", "wf"};
+int linkFromCode(const String &c) { for (int i = 1; i < 5; i++) if (c == LINK_CODE[i]) return i; return 0; }
+
+void setBcastRate(bool lr) {
+  esp_now_rate_config_t rc = {};
+  rc.phymode = lr ? WIFI_PHY_MODE_LR : WIFI_PHY_MODE_11B;
+  rc.rate = lr ? WIFI_PHY_RATE_LORA_500K : WIFI_PHY_RATE_1M_L;
+  esp_now_set_peer_rate_config(BCAST, &rc);
+}
+
 String radioSend(const Frame &f) {
-  if (!cfg.wifiOn) return "off";
   String plain = plainOf(f);
   if (plain.length() > 227) plain = plain.substring(0, 227);
   uint8_t nonce[12], out[250];
@@ -562,8 +589,27 @@ String radioSend(const Frame &f) {
   size_t n = c3::seal(keys, nonce, (const uint8_t *)plain.c_str(), plain.length(), out, sizeof(out));
   if (!n) return "too big";
 
-  String via = "espnow";
   Peer *p = f.dst ? findPeer(f.dst, false) : nullptr;
+  if (forceLink) {   // link test: exactly one link, no fallback
+    String v = "off";
+    if (forceLink == 1) { if (btLinkReady() && btLinkQueue(out, n)) v = "bt"; }
+    else if (forceLink == 2 || forceLink == 3) {
+      if (cfg.wifiOn && espNowStarted) {
+        setBcastRate(forceLink == 3);
+        if (esp_now_send(BCAST, out, n) == ESP_OK) { enSent++; v = forceLink == 3 ? "espnow-lr" : "espnow"; } else enFail++;
+        delay(8);                         // let it leave at this rate before switching back
+        setBcastRate(cfg.link == 3);
+      }
+    } else if (forceLink == 4) {
+      if (cfg.wifiOn && p && wifiLinkUp(*p)) { udp.beginPacket(p->ip, LINK_PORT); udp.write(out, n); if (udp.endPacket()) v = "wifi"; }
+    }
+    return v;
+  }
+  if (!cfg.wifiOn) {   // Far mode / Wi-Fi off: Bluetooth Long Range only
+    return (btLinkReady() && btLinkQueue(out, n)) ? "bt" : "off";
+  }
+
+  String via = "espnow";
   bool useBt = btLinkReady() && (cfg.link == 0 || cfg.link == 1);
   bool useNow = cfg.link != 1 || !btLinkReady();
   if (p && wifiLinkUp(*p)) {
@@ -858,7 +904,7 @@ void processRaw(const uint8_t *data, int len, const char *via, int rssi, IPAddre
   } else if (oneHop) {
     p->neighSeen = millis();
     p->hops = 1;
-    if (isWifi) { p->ip = ip; p->udpSeen = millis(); }
+    if (isWifi) { p->ip = ip; p->udpSeen = millis(); p->lkSeen[4] = millis(); p->lkRssi[4] = 0; }
     else {
       p->rssi = rssi;
       p->enSeen = millis();
@@ -872,6 +918,27 @@ void processRaw(const uint8_t *data, int len, const char *via, int rssi, IPAddre
   if (f.type == 'H') {                       // hello: nick|ssid (one hop, not relayed)
     String b[2];
     if (splitBar(f.body, b, 2) == 2) { p->nick = b[0]; p->ssid = b[1]; }
+    return;
+  }
+  if (f.type == 'Q') {                       // link test: code|kind|seq|their_rssi  (kind b beacon, p ping, o pong)
+    if (!oneHop) return;
+    String b[4];
+    if (splitBar(f.body, b, 4) < 3) return;
+    int lk = linkFromCode(b[0]);
+    if (!lk) return;
+    p->lkSeen[lk] = millis();
+    p->lkRssi[lk] = isWifi ? 0 : rssi;
+    if (b[1] == "p" && f.dst == cfg.id) {          // ping for me: answer over the same link
+      Frame r;
+      r.type = 'Q'; r.src = cfg.id; r.dst = f.src; r.mid = ++msgCounter; r.ttl = 0; r.path = hexId(cfg.id);
+      r.body = b[0] + "|o|" + b[2] + "|" + String(isWifi ? 0 : rssi);
+      forceLink = lk; radioSend(r); forceLink = 0;
+    } else if (b[1] == "o" && f.dst == cfg.id) {   // pong
+      uint32_t seq = strtoul(b[2].c_str(), nullptr, 10);
+      long ms = (long)(millis() - seq);
+      toAll("{\"t\":\"lping\",\"id\":" + q(hexId(f.src)) + ",\"link\":\"" + b[0] + "\",\"ms\":" + String(ms) +
+            ",\"rssi\":" + String(isWifi ? 0 : rssi) + ",\"rr\":" + (b[3].length() ? b[3] : String("0")) + "}\n");
+    }
     return;
   }
   if (markSeen(f.src, f.mid)) return;
@@ -1168,8 +1235,32 @@ void radarTask() {
 // ======================================================================
 //  Link upkeep: hello, presence, near/far, link events
 // ======================================================================
+// send one link-test frame over one link; returns the link it really used ("off" if that link is down)
+String sendProbe(int lk, uint16_t dst, char kind) {
+  Frame f;
+  f.type = 'Q'; f.src = cfg.id; f.dst = dst; f.mid = ++msgCounter; f.ttl = 0; f.path = hexId(cfg.id);
+  f.body = String(LINK_CODE[lk]) + "|" + kind + "|" + String(millis()) + "|0";
+  forceLink = lk;
+  String v = radioSend(f);
+  forceLink = 0;
+  return v;
+}
+
+// every second one link sends a small beacon, so every board knows which links reach which board
+void probeTask() {
+  static uint32_t last = 0;
+  static int next = 1;
+  if (millis() - last < 1000) return;
+  last = millis();
+  for (int tries = 0; tries < 3; tries++) {
+    int lk = next;
+    next = next % 3 + 1;                 // BT LR, ESP-NOW, ESP-NOW LR (Wi-Fi is checked by its own hello)
+    bool up = lk == 1 ? btLinkReady() : (cfg.wifiOn && espNowStarted);
+    if (up) { sendProbe(lk, 0, 'b'); break; }
+  }
+}
+
 void linkTask() {
-  if (!cfg.wifiOn) return;
   uint32_t now = millis();
 
   if (now - lastPresence > 15000) {
@@ -1182,7 +1273,8 @@ void linkTask() {
   Frame h;
   h.type = 'H'; h.src = cfg.id; h.dst = 0; h.mid = 0; h.ttl = 0; h.path = hexId(cfg.id);
   h.body = cfg.nick + "|" + cfg.ssid;
-  radioSend(h);   // ESP-NOW
+  radioSend(h);   // ESP-NOW and/or Bluetooth LR
+  if (!cfg.wifiOn) return;   // Far mode: no Wi-Fi work below
 
   if (nearTarget && WiFi.isConnected()) findPeer(nearTarget, true)->ip = WiFi.gatewayIP();
   // hello over the Wi-Fi link too, so both sides know it works
@@ -1249,7 +1341,7 @@ void linkTask() {
 // ======================================================================
 //  Wi-Fi
 // ======================================================================
-bool wifiStarted = false, espNowStarted = false;
+// (wifiStarted / espNowStarted declared near the top)
 
 void startWifi() {
   // tear down only what is really running (some cores crash on esp_now_deinit before init)
@@ -1426,6 +1518,15 @@ void handleCommand(int u, String line) {
     if (e.length()) sendUser(u, e.indexOf("saved") >= 0 ? info(e) : err(e));
     delay(150);
     if (me.authed) sendUser(u, statusJson(u));
+  }
+  else if (cmd == "LPING") {   // LPING <board> <bt|en|lr|wf>: ping one board over exactly one link
+    int sp2 = rest.indexOf(' ');
+    String id = sp2 > 0 ? rest.substring(0, sp2) : rest, code = sp2 > 0 ? rest.substring(sp2 + 1) : "bt";
+    int lk = linkFromCode(code);
+    uint16_t dst = strtoul(id.c_str(), nullptr, 16);
+    if (!lk || !dst) { sendUser(u, err("use: LPING <board> bt|en|lr|wf")); return; }
+    String v = sendProbe(lk, dst, 'p');
+    if (v == "off") sendUser(u, "{\"t\":\"lping\",\"id\":" + q(id) + ",\"link\":\"" + code + "\",\"ms\":-1,\"err\":\"link off\"}\n");
   }
   else if (cmd == "SCAN") sendUser(u, wifiScanJson());
   else if (cmd == "UNPAIR") { sendUser(u, info("all Bluetooth pairings removed")); delay(200); bleDeleteBonds(); }
@@ -2039,9 +2140,6 @@ void loop() {
       }
     }
 
-    // other boards
-    Pkt k;
-    while (xQueueReceive(pktQueue, &k, 0) == pdTRUE) processRaw(k.d, k.len, k.via ? "bt" : "espnow", k.rssi, IPAddress(), k.mac);
     int n = udp.parsePacket();
     while (n > 0) {
       uint8_t buf[250];
@@ -2049,10 +2147,15 @@ void loop() {
       if (len > 0) processRaw(buf, len, "wifi", 0, udp.remoteIP(), nullptr);
       n = udp.parsePacket();
     }
-    linkTask();
     radarTask();
-    btLinkTask();
   }
+
+  // other boards - also when Wi-Fi is off (Far mode uses Bluetooth Long Range only)
+  Pkt k;
+  while (xQueueReceive(pktQueue, &k, 0) == pdTRUE) processRaw(k.d, k.len, k.via ? "bt" : "espnow", k.rssi, IPAddress(), k.mac);
+  linkTask();
+  probeTask();
+  btLinkTask();
 
   // delayed actions (after replying to the other board)
   if (deferredNetkey.length() && millis() - deferredAt > 1000) {
