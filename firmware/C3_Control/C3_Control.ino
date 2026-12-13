@@ -34,6 +34,9 @@
 #include <esp_now.h>
 #include <esp_arduino_version.h>
 #include <Update.h>
+#include <vector>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
 #if ESP_ARDUINO_VERSION_MAJOR >= 4
 #define C3_BLE4 1
 #include "host/ble_gap.h"   // ble_gap_ext_adv_active()
@@ -172,7 +175,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.21"
+#define FW_VERSION "3.22"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -251,6 +254,12 @@ struct Sha256 {
   }
 };
 Sha256 otaSha;
+// "Update all boards": this board sends its own running firmware to the others over Wi-Fi
+volatile bool spreadBusy = false;
+portMUX_TYPE spreadMux = portMUX_INITIALIZER_UNLOCKED;
+char spreadMsg[200];
+volatile bool spreadNew = false;
+String spreadTargets;
 uint32_t radioBusyUntil = 0;   // millis: until then Bluetooth Long Range listening stays paused
 #define radioBusy() (otaUser >= 0 || millis() < radioBusyUntil)   // a macro: a function here would confuse the Arduino prototype generator
 // Board location: from the connected phone's GPS (LOC) or saved once for a fixed board (SET loc)
@@ -1226,6 +1235,153 @@ void radarStop() {
 }
 
 // body: on|ctrl|rate|id,id,...   or   off|ctrl
+void spreadSay(const String &m) {
+  portENTER_CRITICAL(&spreadMux);
+  strncpy(spreadMsg, m.c_str(), sizeof(spreadMsg) - 1);
+  spreadMsg[sizeof(spreadMsg) - 1] = 0;
+  spreadNew = true;
+  portEXIT_CRITICAL(&spreadMux);
+  Serial.printf("[spread] %s\n", m.c_str());
+}
+
+/** size of the app image in a partition (header + segments + checksum padding + appended SHA) */
+size_t appImageSize(const esp_partition_t *part) {
+  uint8_t h[24];
+  if (esp_partition_read(part, 0, h, sizeof(h)) != ESP_OK || h[0] != 0xE9) return 0;
+  size_t off = 24;
+  for (int i = 0; i < h[1]; i++) {
+    uint8_t sh[8];
+    if (esp_partition_read(part, off, sh, 8) != ESP_OK) return 0;
+    uint32_t len = sh[4] | sh[5] << 8 | sh[6] << 16 | (uint32_t) sh[7] << 24;
+    off += 8 + len;
+    if (off > part->size) return 0;
+  }
+  size_t total = (off & ~(size_t) 15) + 16;
+  if (h[23] == 1) total += 32;
+  return total <= part->size ? total : 0;
+}
+
+String readLineFrom(WiFiClient &c, uint32_t ms) {
+  String l;
+  uint32_t t0 = millis();
+  while (millis() - t0 < ms && c.connected()) {
+    while (c.available()) { char ch = c.read(); if (ch == '\n') return l; if (l.length() < 600) l += ch; }
+    delay(5);
+  }
+  return l;
+}
+
+/** send this board's firmware to one board (already joined to its hotspot). returns "" or an error */
+String spreadOne(const esp_partition_t *part, size_t size, const String &shaHex) {
+  WiFiClient c;
+  if (!c.connect(WiFi.gatewayIP(), APP_PORT, 5000)) return "no answer on its app port";
+  c.setNoDelay(true);
+  c.print("AUTH " + cfg.netkey + "\n");
+  uint32_t t0 = millis();
+  bool authed = false;
+  String fwLine;
+  while (millis() - t0 < 4000) {
+    String l = readLineFrom(c, 1000);
+    if (l.indexOf("wrong network key") >= 0) return "different network key";
+    if (l.indexOf("\"t\":\"st\"") >= 0) { authed = true; fwLine = l; break; }
+  }
+  if (!authed) return "login failed";
+  if (fwLine.indexOf("\"fw\":\"" FW_VERSION "\"") >= 0) { c.stop(); return "same"; }
+  c.print("OTA " + String(size) + " " + shaHex + "\n");
+  t0 = millis();
+  bool ready = false;
+  while (millis() - t0 < 8000) {
+    String l = readLineFrom(c, 1000);
+    if (l.indexOf("\"st\":\"ready\"") >= 0) { ready = true; break; }
+    if (l.indexOf("\"t\":\"err\"") >= 0) return "refused: " + l.substring(0, 120);
+  }
+  if (!ready) return "not ready (older firmware without over-the-air support? update it by USB once)";
+  static uint8_t buf[1460];
+  size_t sent = 0, nextSay = 131072;
+  while (sent < size) {
+    size_t n = min((size_t) sizeof(buf), size - sent);
+    if (esp_partition_read(part, sent, buf, n) != ESP_OK) return "cannot read own firmware";
+    size_t w = 0;
+    uint32_t tw = millis();
+    while (w < n) {
+      int k = c.write(buf + w, n - w);
+      if (k > 0) { w += k; tw = millis(); } else { if (!c.connected() || millis() - tw > 10000) return "connection lost"; delay(2); }
+    }
+    sent += n;
+    while (c.available()) c.read();          // progress lines from the other board
+    if (sent >= nextSay) { nextSay += 131072; spreadSay("sending " + String(sent * 100 / size) + "%"); }
+  }
+  t0 = millis();
+  while (millis() - t0 < 30000) {
+    String l = readLineFrom(c, 2000);
+    if (l.indexOf("\"st\":\"done\"") >= 0) { c.stop(); return ""; }
+    if (l.indexOf("\"t\":\"err\"") >= 0) { c.stop(); return l.substring(0, 140); }
+    if (!c.connected()) break;
+  }
+  c.stop();
+  return "no confirmation";
+}
+
+void spreadTask(void *) {
+  const esp_partition_t *part = esp_ota_get_running_partition();
+  size_t size = part ? appImageSize(part) : 0;
+  if (!size) { spreadSay("✗ cannot read this board's firmware"); spreadBusy = false; vTaskDelete(nullptr); return; }
+  // fingerprint of what we send (the receiver checks it)
+  Sha256 sh; sh.init();
+  static uint8_t buf[2048];
+  for (size_t o = 0; o < size; o += sizeof(buf)) {
+    size_t n = min((size_t) sizeof(buf), size - o);
+    esp_partition_read(part, o, buf, n);
+    sh.update(buf, n);
+  }
+  uint8_t hb[32]; sh.finish(hb);
+  char hex[65];
+  for (int i = 0; i < 32; i++) sprintf(hex + i * 2, "%02x", hb[i]);
+  String shaHex = hex;
+  int ok = 0, same = 0, fail = 0;
+  String failed;
+  // targets: listed ids or every board we hear
+  std::vector<uint16_t> ids;
+  if (spreadTargets == "ALL") { for (auto &p : peers) if (p.id && p.ssid.length() && !(millis() - p.lastSeen > 60000)) ids.push_back(p.id); }
+  else {
+    int st = 0;
+    while (st < (int) spreadTargets.length()) {
+      int cpos = spreadTargets.indexOf(',', st);
+      String id = cpos < 0 ? spreadTargets.substring(st) : spreadTargets.substring(st, cpos);
+      st = cpos < 0 ? spreadTargets.length() : cpos + 1;
+      uint16_t v = parseId(id);
+      if (v && v != cfg.id) ids.push_back(v);
+    }
+  }
+  if (ids.empty()) { spreadSay("✗ no other boards heard"); spreadBusy = false; vTaskDelete(nullptr); return; }
+  spreadSay("firmware " FW_VERSION ", " + String(size / 1024) + " KB -> " + String(ids.size()) + " board(s)");
+  for (uint16_t id : ids) {
+    Peer *p = findPeer(id, false);
+    String name = hexId(id);
+    if (!p || !p->ssid.length()) { fail++; failed += name + " (not heard) "; continue; }
+    spreadSay(name + ": joining its Wi-Fi");
+    radioBusyUntil = millis() + 120000;
+    WiFi.disconnect(false, false);
+    delay(200);
+    WiFi.begin(p->ssid.c_str(), cfg.pass.length() >= 8 ? cfg.pass.c_str() : nullptr);
+    uint32_t t0 = millis();
+    while (!WiFi.isConnected() && millis() - t0 < 20000) delay(100);
+    if (!WiFi.isConnected()) { fail++; failed += name + " (cannot join) "; spreadSay(name + ": ✗ cannot join its Wi-Fi"); continue; }
+    spreadSay(name + ": connected, sending firmware");
+    String e = spreadOne(part, size, shaHex);
+    if (e == "same") { same++; spreadSay(name + ": already " FW_VERSION); }
+    else if (e.length()) { fail++; failed += name + " "; spreadSay(name + ": ✗ " + e); }
+    else { ok++; spreadSay(name + ": ✓ updated - restarting"); }
+    WiFi.disconnect(false, true);
+    delay(500);
+  }
+  radioBusyUntil = millis() + 500;
+  spreadSay("finished: " + String(ok) + " updated, " + String(same) + " already up to date, " + String(fail) + " failed" +
+            (failed.length() ? " (" + failed + ")" : ""));
+  spreadBusy = false;
+  vTaskDelete(nullptr);
+}
+
 String unhex(const String &h) {
   String o;
   for (int i = 0; i + 1 < (int)h.length(); i += 2) o += (char) strtoul(h.substring(i, i + 2).c_str(), nullptr, 16);
@@ -1477,6 +1633,7 @@ void linkTask() {
   radioSend(h);   // ESP-NOW and/or Bluetooth LR
   if (!cfg.wifiOn) return;   // Far mode: no Wi-Fi work below
   if (fastOn) return;        // fast radar: staying on the phone's hotspot
+  if (spreadBusy) return;    // sending firmware to another board
 
   if (nearTarget && WiFi.isConnected()) findPeer(nearTarget, true)->ip = WiFi.gatewayIP();
   // hello over the Wi-Fi link too, so both sides know it works
@@ -1749,6 +1906,17 @@ void handleCommand(int u, String line) {
     radarStop();
     Serial.printf("[ota] receiving %u bytes\n", (unsigned) sz);
     sendUser(u, "{\"t\":\"ota\",\"st\":\"ready\",\"size\":" + String(sz) + "}\n");
+  }
+  else if (cmd == "SPREAD") {   // SPREAD all | SPREAD id,id : send this board's firmware to the other boards
+    if (spreadBusy) { sendUser(u, err("already updating other boards")); return; }
+    if (!cfg.wifiOn) { sendUser(u, err("needs Wi-Fi on (Far mode off)")); return; }
+    if (radarOn) radarStop();
+    spreadTargets = rest.length() ? rest : String("all");
+    spreadTargets.toUpperCase();
+    spreadBusy = true;
+    nearTarget = 0;
+    xTaskCreate(spreadTask, "spread", 8192, nullptr, 1, nullptr);
+    sendUser(u, info("updating the other boards - progress follows"));
   }
   else if (cmd == "BLAST") {   // BLAST <KB>: send that much test data as fast as possible (speed test)
     int kb = constrain(rest.toInt(), 1, 512);
@@ -2362,6 +2530,14 @@ void radioReport() {
 
 void loop() {
   radioReport();
+  if (spreadNew) {
+    char m[200];
+    portENTER_CRITICAL(&spreadMux);
+    memcpy(m, spreadMsg, sizeof(m));
+    spreadNew = false;
+    portEXIT_CRITICAL(&spreadMux);
+    toAll("{\"t\":\"spread\",\"msg\":" + q(String(m)) + ",\"busy\":" + String(spreadBusy ? 1 : 0) + "}\n");
+  }
   // Bluetooth events and commands
   Ev e;
   while (xQueueReceive(evQueue, &e, 0) == pdTRUE) handleBleEvent(e);

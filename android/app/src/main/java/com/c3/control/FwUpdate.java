@@ -32,7 +32,19 @@ class FwUpdate {
     AlertDialog dlg;
     ProgressBar bar;
     TextView tMsg;
-    TextView tInfo;
+    TextView tInfo, tSpread;
+    final StringBuilder spreadLog = new StringBuilder();
+
+    void spreadAll() {
+        if (!a.connected()) { a.toast("Connect to a board first"); return; }
+        JSONObject st = a.lastStatus;
+        String cur = st != null ? st.optString("fw") : "?";
+        a.confirm("Board " + a.myBoard + " (firmware " + cur + ") will send its firmware to every other board it hears, one by one.\n\n"
+                + "Each board restarts when done. Takes ~1 min per board. Update this board first (step 2) if it is not the newest.", () -> {
+            spreadLog.setLength(0);
+            a.send("SPREAD all");
+        });
+    }
 
     FwUpdate(MainActivity a) { this.a = a; }
 
@@ -50,6 +62,12 @@ class FwUpdate {
         g.addView(a.row(
                 a.pill("1 · Download latest", MainActivity.CARD2, MainActivity.TXT, v -> download()),
                 a.pill("2 · Install on board", MainActivity.BLUE, Color.WHITE, v -> install())));
+        g.addView(a.row(a.pill("3 · Update all other boards", MainActivity.ORANGE, Color.BLACK, v -> spreadAll())));
+        g.addView(a.text("Step 3: this board sends its own firmware to every other board it hears (Wi-Fi, one at a time, "
+                + "each checks the fingerprint). Works by Bluetooth too. Boards already on the same version are skipped. "
+                + "The other boards need version 3.19 or newer once.", 11, false, MainActivity.DIM));
+        tSpread = a.text("", 12, false, MainActivity.ACC);
+        g.addView(tSpread);
         g.addView(a.text("Step 2 needs the Wi-Fi link: join the board's hotspot C3-xxxx (password 12345678) and wait for \"Wi-Fi\" in the top bar. "
                 + "One-time: boards flashed before version 3.19 need one last USB flash (new memory layout) - after that, updates are over the air.", 11, false, MainActivity.DIM));
         showInfo();
@@ -140,6 +158,15 @@ class FwUpdate {
     /** lines from the board; true = handled */
     boolean onLine(JSONObject o) {
         String t = o.optString("t");
+        if (t.equals("spread")) {
+            String m = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(new java.util.Date()) + "  " + o.optString("msg");
+            spreadLog.insert(0, m + "\n");
+            if (spreadLog.length() > 1500) spreadLog.setLength(1500);
+            if (tSpread != null) tSpread.setText(spreadLog.toString().trim());
+            a.log("⬆ " + o.optString("msg"));
+            if (o.optInt("busy") == 0) a.toast(o.optString("msg"));
+            return true;
+        }
         if (t.equals("ota")) {
             switch (o.optString("st")) {
                 case "ready": stream(); break;
