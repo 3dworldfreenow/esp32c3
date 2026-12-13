@@ -200,7 +200,6 @@ bool locFixed = false;
 // Aim mode: fast beacons so a Yagi can be pointed by watching the signal
 uint16_t aimWatch = 0;
 uint32_t aimWatchUntil = 0, aimFastUntil = 0;
-String locStr() { return (myLat != 0 || myLon != 0) ? String(myLat, 5) + "|" + String(myLon, 5) : String("|"); }
 c3::Keys keys;
 
 // ---------------- settings ----------------
@@ -1261,6 +1260,8 @@ void radarTask() {
 // ======================================================================
 //  Link upkeep: hello, presence, near/far, link events
 // ======================================================================
+String locStr() { return (myLat != 0 || myLon != 0) ? String(myLat, 5) + "|" + String(myLon, 5) : String("|"); }
+
 // send one link-test frame over one link; returns the link it really used ("off" if that link is down)
 String sendProbe(int lk, uint16_t dst, char kind) {
   Frame f;
