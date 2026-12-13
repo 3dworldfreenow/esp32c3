@@ -175,6 +175,7 @@ public class MainActivity extends Activity {
     ScrollView chatScroll;
     final View[] pages = new View[6];
     final RadarPage radar = new RadarPage(this);
+    final SpeedTest speed = new SpeedTest(this);
     final TextView[] navItems = new TextView[6];
     TextView tTitle, tState, tNet, tPhone, tLink, tLog;
     Button bConnect, bTo, bMon, bMic;
@@ -279,7 +280,15 @@ public class MainActivity extends Activity {
         head.setPadding(dp(18), dp(12), dp(18), dp(10));
         head.setBackgroundColor(SURF);
         tTitle = text("Chat", 24, true, TXT);
-        head.addView(tTitle);
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        titleRow.addView(tTitle, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView bSpeed = text("⚡ Speed", 13, true, Color.BLACK);
+        bSpeed.setPadding(dp(12), dp(6), dp(12), dp(6));
+        bSpeed.setBackground(round(ORANGE, 16));
+        bSpeed.setOnClickListener(v -> speed.open());
+        titleRow.addView(bSpeed);
+        head.addView(titleRow);
         tState = text("● Not connected", 13, false, ORANGE);
         head.addView(tState);
         root.addView(head);
@@ -2212,7 +2221,8 @@ public class MainActivity extends Activity {
         if (cmd.isEmpty()) return;
         if (!connected()) { toast("Not connected"); return; }
         final String c = cmd;
-        boolean quiet = c.equals("GET") || c.startsWith("LOC ") || c.startsWith("AIM ") || (c.startsWith("FILE ") && !c.matches("^FILE \\S+ \\S+ 0 .*"));
+        boolean quiet = c.equals("GET") || c.startsWith("LOC ") || c.startsWith("AIM ") || c.startsWith("SPEED ")
+                || (speed.active() && c.startsWith("RCMD ")) || (c.startsWith("FILE ") && !c.matches("^FILE \\S+ \\S+ 0 .*"));
         if (!quiet) log("> " + c.replaceAll("^(RCMD \\S+ )\\S+", "$1****") + "   [phone → board by " + (tcpUp ? "Wi-Fi" : "Bluetooth") + "]");
         if (tcpUp) {
             io.execute(() -> { tcpWrite(c); if (onSent != null) ui.post(onSent); });
@@ -2391,6 +2401,7 @@ public class MainActivity extends Activity {
     void handleLine(String line, String phoneVia) {
         try {
             JSONObject o = new JSONObject(line);
+            if (speed.onLine(o, line)) return;
             switch (o.optString("t")) {
                 case "st": showStatus(o); radar.updateBoards(o); break;
                 case "radar": radar.onData(o); break;
