@@ -198,12 +198,12 @@ class FastRadar {
         tInfo = a.text("", 11, false, MainActivity.DIM);
         root.addView(tInfo);
         root.addView(a.row(
-                a.pill("⚙ Hotspot", MainActivity.CARD2, MainActivity.TXT, v -> hotspotDialog()),
+                a.pill("⚙ Network", MainActivity.CARD2, MainActivity.TXT, v -> hotspotDialog()),
                 a.pill("📐 Room & positions", MainActivity.CARD2, MainActivity.TXT, v -> roomDialog()),
-                a.pill(a.prefs.getBoolean("frPhoneTx", true) ? "📱 Phone node ON" : "📱 Phone node OFF", MainActivity.CARD2, MainActivity.TXT, v -> {
+                a.pill(a.prefs.getBoolean("frPhoneTx", true) ? "📡 Extra node ON" : "📡 Extra node OFF", MainActivity.CARD2, MainActivity.TXT, v -> {
                     boolean on = !a.prefs.getBoolean("frPhoneTx", true);
                     a.prefs.edit().putBoolean("frPhoneTx", on).apply();
-                    ((Button) v).setText(on ? "📱 Phone node ON" : "📱 Phone node OFF");
+                    ((Button) v).setText(on ? "📡 Extra node ON" : "📡 Extra node OFF");
                 })));
 
         d.setContentView(root);
@@ -212,7 +212,7 @@ class FastRadar {
         showTab(a.prefs.getInt("frTab", 0));
         listen();
         a.ui.post(tick);
-        if (a.prefs.getString("hsSsid", "").isEmpty()) hotspotDialog();
+        if (netSsid().isEmpty()) hotspotDialog();
     }
 
     void showTab(int k) {
@@ -242,27 +242,72 @@ class FastRadar {
         bLink.setText("Link: " + label(selKey) + " ▾");
     }
 
-    String nodeName(String id) { return id.equals("FFFF") ? "Phone" : r.name(id); }
+    String nodeName(String id) { return id.equals("FFFF") ? (routerMode() ? "Router" : "Phone") : r.name(id); }
 
     String label(String key) {
         Lnk l = links.get(key);
         return l == null ? key : nodeName(l.tx) + "→" + nodeName(l.rx);
     }
 
+    boolean routerMode() { return a.prefs.getInt("frNet", 0) == 1; }
+    String netSsid() { return a.prefs.getString(routerMode() ? "rtSsid" : "hsSsid", ""); }
+    String netPass() { return a.prefs.getString(routerMode() ? "rtPass" : "hsPass", ""); }
+
+    /** this phone's Wi-Fi address (router mode: the boards send to it) */
+    static String phoneWifiIp() {
+        try {
+            for (java.net.NetworkInterface ni : java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces())) {
+                if (!ni.isUp() || !ni.getName().startsWith("wlan")) continue;
+                for (InetAddress ad : java.util.Collections.list(ni.getInetAddresses()))
+                    if (ad instanceof java.net.Inet4Address && ad.isSiteLocalAddress()) return ad.getHostAddress();
+            }
+        } catch (Exception ignored) { }
+        return "";
+    }
+
+    String fastCmd() {
+        String ss = netSsid(), pw = netPass();
+        String cmd = "RADAR fast " + String.join(",", r.selected) + " " + a.prefs.getInt("radarRate", 20) + " " + hex(ss) + " " + (pw.isEmpty() ? "00" : hex(pw));
+        if (routerMode()) cmd += " " + phoneWifiIp();
+        return cmd;
+    }
+
     void hotspotDialog() {
         LinearLayout box = a.vbox();
         box.setPadding(a.dp(20), a.dp(8), a.dp(20), a.dp(8));
-        box.addView(a.text("1. Turn on this phone's hotspot and set its band to 2.4 GHz (the boards cannot use 5 GHz).\n"
-                + "2. Type its name and password here. They go to the boards encrypted through your network.", 13, false, MainActivity.TXT));
-        EditText es = a.edit(a.prefs.getString("hsSsid", ""), android.text.InputType.TYPE_CLASS_TEXT);
-        es.setHint("Hotspot name");
-        EditText ep = a.edit(a.prefs.getString("hsPass", ""), android.text.InputType.TYPE_CLASS_TEXT);
-        ep.setHint("Hotspot password");
+        final int[] mode = {a.prefs.getInt("frNet", 0)};
+        android.widget.RadioGroup rg = new android.widget.RadioGroup(a);
+        String[] opts = {"📱 This phone's hotspot (set it to 2.4 GHz)", "📶 Room Wi-Fi / router (e.g. Jio) - phone joins it too; the router becomes a radar node"};
+        for (int i = 0; i < 2; i++) {
+            android.widget.RadioButton rb = new android.widget.RadioButton(a);
+            rb.setText(opts[i]);
+            rb.setTextColor(MainActivity.TXT);
+            rb.setId(2000 + i);
+            rg.addView(rb);
+        }
+        rg.check(2000 + mode[0]);
+        box.addView(rg);
+        EditText es = a.edit("", android.text.InputType.TYPE_CLASS_TEXT);
+        EditText ep = a.edit("", android.text.InputType.TYPE_CLASS_TEXT);
+        Runnable fill = () -> {
+            es.setText(a.prefs.getString(mode[0] == 1 ? "rtSsid" : "hsSsid", ""));
+            ep.setText(a.prefs.getString(mode[0] == 1 ? "rtPass" : "hsPass", ""));
+            es.setHint(mode[0] == 1 ? "Wi-Fi name (2.4 GHz)" : "Hotspot name");
+            ep.setHint(mode[0] == 1 ? "Wi-Fi password" : "Hotspot password");
+        };
+        fill.run();
+        rg.setOnCheckedChangeListener((g, id) -> { mode[0] = id - 2000; fill.run(); });
         box.addView(es);
         box.addView(ep);
-        new android.app.AlertDialog.Builder(a).setTitle("Phone hotspot").setView(box)
-                .setPositiveButton("Save", (x, y) -> a.prefs.edit().putString("hsSsid", es.getText().toString().trim())
-                        .putString("hsPass", ep.getText().toString()).apply())
+        box.addView(a.text("Router mode: connect THIS phone to the same Wi-Fi before Start. The boards use only 2.4 GHz - "
+                + "if the router has separate 2.4/5 GHz names, use the 2.4 GHz one. Name and password go to the boards encrypted.", 12, false, MainActivity.DIM));
+        new android.app.AlertDialog.Builder(a).setTitle("Network for fast radar").setView(box)
+                .setPositiveButton("Save", (x, y) -> {
+                    a.prefs.edit().putInt("frNet", mode[0])
+                            .putString(mode[0] == 1 ? "rtSsid" : "hsSsid", es.getText().toString().trim())
+                            .putString(mode[0] == 1 ? "rtPass" : "hsPass", ep.getText().toString()).apply();
+                    if (roomV != null) roomV.invalidate();
+                })
                 .setNegativeButton("Cancel", null).show();
     }
 
@@ -277,14 +322,14 @@ class FastRadar {
 
     void start() {
         if (!a.connected()) { a.toast("Connect to a board by Bluetooth first"); return; }
-        String ss = a.prefs.getString("hsSsid", ""), pw = a.prefs.getString("hsPass", "");
+        String ss = netSsid();
         if (ss.isEmpty()) { hotspotDialog(); return; }
         if (r.selected.isEmpty()) { a.toast("Pick the boards on the Radar page first"); return; }
-        int rate = a.prefs.getInt("radarRate", 20);
-        a.send("RADAR fast " + String.join(",", r.selected) + " " + rate + " " + hex(ss) + " " + (pw.isEmpty() ? "00" : hex(pw)));
+        if (routerMode() && phoneWifiIp().isEmpty()) { a.toast("Connect this phone to \"" + ss + "\" first"); return; }
+        a.send(fastCmd());
         running = true;
         startedAt = lastRefresh = System.currentTimeMillis();
-        a.toast("Boards are joining your hotspot \"" + ss + "\" - takes ~5-15 s");
+        a.toast("Boards are joining \"" + ss + "\" - takes ~5-15 s");
     }
 
     void stop() {
@@ -409,8 +454,7 @@ class FastRadar {
             long now = System.currentTimeMillis();
             if (running && a.connected() && now - lastRefresh > 50_000) {
                 lastRefresh = now;
-                String ss = a.prefs.getString("hsSsid", ""), pw = a.prefs.getString("hsPass", "");
-                a.send("RADAR fast " + String.join(",", r.selected) + " " + a.prefs.getInt("radarRate", 20) + " " + hex(ss) + " " + (pw.isEmpty() ? "00" : hex(pw)));
+                a.send(fastCmd());
             }
             synchronized (lock) {
                 for (Lnk l : links.values()) process(l, now);
@@ -451,10 +495,12 @@ class FastRadar {
             int liveN = 0;
             float pps = 0;
             for (Lnk l : links.values()) if (now - l.last < 3000) { liveN++; pps += l.pps; }
-            sb.append(running ? "ON" : "off").append(" · ").append(joined).append(" board(s) on hotspot · ").append(liveN).append(" links · ")
+            sb.append(running ? "ON" : "off").append(" · ").append(joined).append(routerMode() ? " board(s) on Wi-Fi · " : " board(s) on hotspot · ").append(liveN).append(" links · ")
                     .append(Math.round(pps)).append(" pkts/s").append(calibrating ? " · CALIBRATING…" : "");
         }
-        if (running && joined == 0 && now - startedAt > 20_000) sb.append("\n⚠ no board joined - hotspot on? 2.4 GHz? name/password right? (⚙ Hotspot)");
+        if (running && joined == 0 && now - startedAt > 20_000) sb.append(routerMode()
+                ? "\n⚠ no board joined - 2.4 GHz Wi-Fi name/password right? phone on the same Wi-Fi? (⚙ Network)"
+                : "\n⚠ no board joined - hotspot on? 2.4 GHz? name/password right? (⚙ Network)");
         if (!fanNote.isEmpty()) sb.append("\n").append(fanNote);
         tStatus.setText(sb.toString());
         if (!selKey.isEmpty()) bLink.setText("Link: " + label(selKey) + " ▾");
@@ -660,7 +706,7 @@ class FastRadar {
             String[] v = s.split(",");
             try { return new float[]{Float.parseFloat(v[0]), Float.parseFloat(v[1]), Float.parseFloat(v[2])}; } catch (Exception ignored) { }
         }
-        if (id.equals("FFFF")) return new float[]{roomL() / 2, roomW() - 0.5f, 0.8f};
+        if (id.equals("FFFF")) return routerMode() ? new float[]{roomL() - 1.2f, 0.3f, 2.2f} : new float[]{roomL() / 2, roomW() - 0.5f, 0.8f};
         float L = roomL(), W = roomW();
         if (idx == 0) return new float[]{0.3f, 0.4f, 1.0f};
         if (idx == 1) return new float[]{L - 0.3f, W * 0.4f, 1.0f};
@@ -829,7 +875,7 @@ class FastRadar {
             if (f.links.isEmpty()) {
                 p.setColor(MainActivity.DIM);
                 p.setTextSize(13 * dn);
-                c.drawText("No data yet - ⚙ Hotspot, then ▶ Start", left + 8 * dn, h / 2, p);
+                c.drawText("No data yet - ⚙ Network, then ▶ Start", left + 8 * dn, h / 2, p);
             }
         }
     }
