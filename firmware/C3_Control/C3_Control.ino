@@ -171,7 +171,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.16"
+#define FW_VERSION "3.17"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -194,6 +194,13 @@ WebServer web(80);
 WiFiServer tcpSrv(APP_PORT);
 WiFiUDP udp;
 bool wifiStarted = false, espNowStarted = false;
+// Board location: from the connected phone's GPS (LOC) or saved once for a fixed board (SET loc)
+float myLat = 0, myLon = 0;
+bool locFixed = false;
+// Aim mode: fast beacons so a Yagi can be pointed by watching the signal
+uint16_t aimWatch = 0;
+uint32_t aimWatchUntil = 0, aimFastUntil = 0;
+String locStr() { return (myLat != 0 || myLon != 0) ? String(myLat, 5) + "|" + String(myLon, 5) : String("|"); }
 c3::Keys keys;
 
 // ---------------- settings ----------------
@@ -243,6 +250,7 @@ struct Peer {
   uint8_t mac[6] = {0};    // for ESP-NOW unicast (radio-level resend)
   uint32_t btSeen = 0;     // heard over Bluetooth Long Range
   uint32_t enSeen = 0;     // heard over ESP-NOW (not Wi-Fi/UDP)
+  float lat = 0, lon = 0;  // where that board is (from its phone GPS or saved), 0 = unknown
   uint32_t lkSeen[5] = {0};   // per-link probes: 1 BT LR, 2 ESP-NOW, 3 ESP-NOW LR, 4 Wi-Fi
   int lkRssi[5] = {0};
   int btRssi = 0;
@@ -372,6 +380,8 @@ void loadSettings() {
   cfg.link   = prefs.getInt("link", 0);         // auto: listen on every link, use the best one
   cfg.lrtx   = prefs.getInt("lrtx", 20);        // max Bluetooth power for the long-range board link
   cfg.far    = prefs.getBool("far", false);
+  myLat = prefs.getFloat("lat", 0); myLon = prefs.getFloat("lon", 0);
+  locFixed = myLat != 0 || myLon != 0;
   if (cfg.far) { cfg.wifiOn = false; cfg.link = 1; }   // runtime only: turning Far mode off brings the saved values back
   if (!cfg.ssid.length()) cfg.ssid = "C3-" + hexId(cfg.id);
   if (!cfg.name.length()) cfg.name = "C3-" + hexId(cfg.id);
@@ -504,7 +514,8 @@ String peersJson() {
          ",\"wf\":" + String(wifiLinkUp(p) ? 1 : 0) +
          ",\"en\":" + String(p.enSeen && millis() - p.enSeen < NEIGH_TIMEOUT ? p.rssi : 0) +
          ",\"bt\":" + String(btNeighbor(p) ? p.btRssi : 0) +
-         ",\"lk\":[" + lkJson(p) + "]}";
+         ",\"lk\":[" + lkJson(p) + "]" +
+         ((p.lat != 0 || p.lon != 0) ? ",\"la\":" + String(p.lat, 5) + ",\"lo\":" + String(p.lon, 5) : String("")) + "}";
   }
   return j + "]";
 }
@@ -716,6 +727,8 @@ const char *resetWhy() {
 String statusJson(int u) {
   String j = "{\"t\":\"st\",\"fw\":\"" FW_VERSION "\"";
   j += ",\"id\":" + q(hexId(cfg.id)) + ",\"nick\":" + q(cfg.nick);
+  if (myLat != 0 || myLon != 0) j += ",\"la\":" + String(myLat, 5) + ",\"lo\":" + String(myLon, 5);
+  j += ",\"lfix\":" + String(locFixed ? 1 : 0);
   j += ",\"me\":" + q(u >= 0 ? users[u].name : String(""));
   j += ",\"wifi\":" + String(cfg.wifiOn ? 1 : 0);
   j += ",\"ssid\":" + q(cfg.ssid) + ",\"ip\":" + q(apIP().toString());
@@ -826,6 +839,12 @@ String applySetting(const String &key, const String &val) {
     cfg.link = v; prefs.putInt("link", v);
     startWifi();
   }
+  else if (key == "loc") {   // "lat,lon" saves a fixed location for this board, "" clears it
+    int c = val.indexOf(',');
+    float la = c > 0 ? val.substring(0, c).toFloat() : 0, lo = c > 0 ? val.substring(c + 1).toFloat() : 0;
+    prefs.putFloat("lat", la); prefs.putFloat("lon", lo);
+    myLat = la; myLon = lo; locFixed = la != 0 || lo != 0;
+  }
   else if (key == "far") {
     bool v = val.toInt() != 0;
     prefs.putBool("far", v);
@@ -916,8 +935,10 @@ void processRaw(const uint8_t *data, int len, const char *via, int rssi, IPAddre
   if (isWifi && nearTarget == f.src && WiFi.isConnected()) rssi = WiFi.RSSI();
 
   if (f.type == 'H') {                       // hello: nick|ssid (one hop, not relayed)
-    String b[2];
-    if (splitBar(f.body, b, 2) == 2) { p->nick = b[0]; p->ssid = b[1]; }
+    String b[4];
+    int nb = splitBar(f.body, b, 4);
+    if (nb >= 2) { p->nick = b[0]; p->ssid = b[1]; }
+    if (nb == 4 && b[2].length()) { p->lat = b[2].toFloat(); p->lon = b[3].toFloat(); }
     return;
   }
   if (f.type == 'Q') {                       // link test: code|kind|seq|their_rssi  (kind b beacon, p ping, o pong)
@@ -928,6 +949,9 @@ void processRaw(const uint8_t *data, int len, const char *via, int rssi, IPAddre
     if (!lk) return;
     p->lkSeen[lk] = millis();
     p->lkRssi[lk] = isWifi ? 0 : rssi;
+    if (f.src == aimWatch && millis() < aimWatchUntil && !isWifi)
+      toAll("{\"t\":\"aim\",\"id\":" + q(hexId(f.src)) + ",\"link\":\"" + b[0] + "\",\"rssi\":" + String(rssi) + "}\n");
+    if (b[1] == "a" && f.dst == cfg.id) { aimFastUntil = millis() + 60000; return; }   // someone is aiming at me: beacon fast
     if (b[1] == "p" && f.dst == cfg.id) {          // ping for me: answer over the same link
       Frame r;
       r.type = 'Q'; r.src = cfg.id; r.dst = f.src; r.mid = ++msgCounter; r.ttl = 0; r.path = hexId(cfg.id);
@@ -949,8 +973,10 @@ void processRaw(const uint8_t *data, int len, const char *via, int rssi, IPAddre
 
   if (forMe) {
     if (f.type == 'P') {                     // presence: nick|users
-      String b[2];
-      if (splitBar(f.body, b, 2) == 2) { p->nick = b[0]; p->users = b[1].toInt(); }
+      String b[4];
+      int nb = splitBar(f.body, b, 4);
+      if (nb >= 2) { p->nick = b[0]; p->users = b[1].toInt(); }
+      if (nb == 4 && b[2].length()) { p->lat = b[2].toFloat(); p->lon = b[3].toFloat(); }
     } else if (f.type == 'M') {              // chat: user|text
       String b[2];
       if (splitBar(f.body, b, 2) == 2) {
@@ -1250,7 +1276,7 @@ String sendProbe(int lk, uint16_t dst, char kind) {
 void probeTask() {
   static uint32_t last = 0;
   static int next = 1;
-  if (millis() - last < 1000) return;
+  if (millis() - last < (millis() < aimFastUntil ? 250u : 1000u)) return;
   last = millis();
   for (int tries = 0; tries < 3; tries++) {
     int lk = next;
@@ -1265,14 +1291,14 @@ void linkTask() {
 
   if (now - lastPresence > 15000) {
     lastPresence = now;
-    sendNew('P', 0, cfg.nick + "|" + String(countKind(1) + countKind(2)));
+    sendNew('P', 0, cfg.nick + "|" + String(countKind(1) + countKind(2)) + "|" + locStr());
   }
   if (now - lastHello < 2000) return;
   lastHello = now;
 
   Frame h;
   h.type = 'H'; h.src = cfg.id; h.dst = 0; h.mid = 0; h.ttl = 0; h.path = hexId(cfg.id);
-  h.body = cfg.nick + "|" + cfg.ssid;
+  h.body = cfg.nick + "|" + cfg.ssid + "|" + locStr();
   radioSend(h);   // ESP-NOW and/or Bluetooth LR
   if (!cfg.wifiOn) return;   // Far mode: no Wi-Fi work below
 
@@ -1518,6 +1544,16 @@ void handleCommand(int u, String line) {
     if (e.length()) sendUser(u, e.indexOf("saved") >= 0 ? info(e) : err(e));
     delay(150);
     if (me.authed) sendUser(u, statusJson(u));
+  }
+  else if (cmd == "LOC") {     // LOC lat,lon from the phone's GPS (ignored when this board has a saved location)
+    int c = rest.indexOf(',');
+    if (c > 0 && !locFixed) { myLat = rest.substring(0, c).toFloat(); myLon = rest.substring(c + 1).toFloat(); }
+  }
+  else if (cmd == "AIM") {     // AIM <board>: for 60 s both boards beacon fast and every signal reading goes to the app
+    uint16_t dst = strtoul(rest.c_str(), nullptr, 16);
+    if (!dst) { sendUser(u, err("use: AIM <board>")); return; }
+    aimWatch = dst; aimWatchUntil = millis() + 60000; aimFastUntil = millis() + 60000;
+    for (int lk = 1; lk <= 3; lk++) sendProbe(lk, dst, 'a');
   }
   else if (cmd == "LPING") {   // LPING <board> <bt|en|lr|wf>: ping one board over exactly one link
     int sp2 = rest.indexOf(' ');

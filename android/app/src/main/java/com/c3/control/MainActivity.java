@@ -204,6 +204,7 @@ public class MainActivity extends Activity {
         else registerReceiver(pairRx, f);
 
         showPhoneInfo();
+        startGeo();
         ui.postDelayed(poll, 1500);
         ui.postDelayed(wifiProbe, 1000);
         ui.postDelayed(nearestCheck, 3000);
@@ -214,6 +215,8 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         super.onDestroy();
         ui.removeCallbacksAndMessages(null);
+        geo.stop();
+        beeper.stop();
         try { unregisterReceiver(pairRx); } catch (Exception ignored) { }
         stopVoice(false);
         if (player != null) { player.release(); player = null; }
@@ -226,7 +229,8 @@ public class MainActivity extends Activity {
     void askPermissions() {
         List<String> need = new ArrayList<>();
         String[] perms = Build.VERSION.SDK_INT >= 31
-                ? new String[]{Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT}
+                ? new String[]{Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION}
                 : new String[]{Manifest.permission.ACCESS_FINE_LOCATION};
         for (String p : perms) if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) need.add(p);
         if (!need.isEmpty()) requestPermissions(need.toArray(new String[0]), 1);
@@ -243,6 +247,7 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int code, String[] p, int[] r) {
         showPhoneInfo();
+        startGeo();
         if (code == 2 && r.length > 0 && r[0] == PackageManager.PERMISSION_GRANTED) toggleVoice();
     }
 
@@ -477,6 +482,19 @@ public class MainActivity extends Activity {
                         () -> setOnAll("far", "1"))),
                 pill("Far mode OFF (all)", CARD2, TXT, v -> confirm("Turn off Far mode on all boards? Boards restart with Wi-Fi back on.",
                         () -> setOnAll("far", "0")))));
+
+        g = group(s, "📍  Location (distance, map, aiming)");
+        g.addView(text("Boards have no GPS. Your phone tells its board where it is; boards share it with each other "
+                + "(encrypted). For a board that stays in one place (roof), stand next to it and save its spot.", 12, false, DIM));
+        g.addView(check("Share my phone's location with my board", "shareloc", true));
+        g.addView(row(
+                pill("Save this spot for my board", BLUE, Color.WHITE, v -> {
+                    if (!geo.fix) { toast("No GPS fix yet - go outside and wait a moment"); return; }
+                    confirm(String.format(java.util.Locale.US, "Save %.5f, %.5f (±%d m) as this board's fixed location?", geo.lat, geo.lon, Math.round(geo.acc)),
+                            () -> send(String.format(java.util.Locale.US, "SET loc %.5f,%.5f", geo.lat, geo.lon)));
+                }),
+                pill("Clear saved spot", CARD2, TXT, v -> send("SET loc 0,0"))));
+        g.addView(row(pill("📋 Range test log", CARD2, TXT, v -> showRangeLog())));
 
         g = group(s, "🔵  This board - Bluetooth & identity");
         g.addView(row(
@@ -1126,6 +1144,7 @@ public class MainActivity extends Activity {
             return;
         }
         JSONObject s = lastStatus;
+        boardsList.addView(mapCard(s));
         StringBuilder me = new StringBuilder();
         me.append("Wi-Fi ").append(s.optInt("wifi") == 1 ? s.optDouble("wtx") + " dBm · ch " + s.optInt("ch") : "OFF")
                 .append(" · BLE ").append(s.optInt("btx")).append(" dBm").append(s.optInt("blelr") == 1 ? " LR" : "")
@@ -1168,6 +1187,11 @@ public class MainActivity extends Activity {
             if (!via.equals("lost") && p.optInt("rssi") != 0) d.append(" ").append(p.optInt("rssi")).append(" dBm");
             d.append(" · ").append(p.optInt("h")).append(p.optInt("h") == 1 ? " hop" : " hops")
                     .append(" · ").append(p.optInt("u")).append(" phones · seen ").append(p.optInt("age")).append(" s ago");
+            if (p.has("la") && s.has("la")) {
+                double dm = Geo.dist(s.optDouble("la"), s.optDouble("lo"), p.optDouble("la"), p.optDouble("lo"));
+                double br = Geo.bearing(s.optDouble("la"), s.optDouble("lo"), p.optDouble("la"), p.optDouble("lo"));
+                d.append("\n📍 ").append(Geo.fmtDist(dm)).append(" · ").append(Math.round(br)).append("° ").append(Geo.compass(br));
+            }
             JSONArray lk = p.optJSONArray("lk");
             if (lk == null && p.has("bt")) {   // older firmware: simple lights
                 d.append("\n").append(linkDot("BT LR", p.optInt("bt"), p.optInt("bt") != 0))
@@ -1224,10 +1248,211 @@ public class MainActivity extends Activity {
             ((LinearLayout.LayoutParams) tv.getLayoutParams()).weight = 3f;
             box.addView(r);
         }
+        box.addView(row(
+                pill("🎯 Aim", ORANGE, Color.WHITE, v -> openAim(id)),
+                pill("🗺 Google Maps", CARD, TXT, v -> openMaps(id))));
         return box;
     }
 
     void renderBoardsAgain() { renderBoards(); }
+
+    // ================= location, map, aim, range log =================
+    final Geo geo = new Geo();
+    final Geo.Beeper beeper = new Geo.Beeper();
+    Geo.MapView mapView;
+    Geo.AimView aimView;
+    boolean geoOn;
+
+    void startGeo() {
+        if (geoOn) return;
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
+                && checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) return;
+        geo.start(this);
+        geoOn = true;
+    }
+
+    JSONObject peerById(String id) {
+        JSONArray pa = lastStatus != null ? lastStatus.optJSONArray("peers") : null;
+        if (pa != null) for (int i = 0; i < pa.length(); i++) {
+            JSONObject p = pa.optJSONObject(i);
+            if (p != null && id.equals(p.optString("id"))) return p;
+        }
+        return null;
+    }
+
+    static int bestRssi(JSONObject p) {
+        int best = 0;
+        JSONArray lk = p.optJSONArray("lk");
+        if (lk != null) for (int i = 0; i < 3; i++) { int v = lk.optInt(i); if (v < -1 && (best == 0 || v > best)) best = v; }
+        if (best == 0) best = p.optInt("rssi");
+        return best;
+    }
+
+    LinearLayout mapCard(JSONObject s) {
+        if (mapView == null) { mapView = new Geo.MapView(this); mapView.geo = geo; }
+        mapView.meId = s.optString("id");
+        mapView.meKnown = s.has("la") || geo.fix;
+        mapView.meLat = s.has("la") ? s.optDouble("la") : geo.lat;
+        mapView.meLon = s.has("la") ? s.optDouble("lo") : geo.lon;
+        mapView.pts.clear();
+        JSONArray pa = s.optJSONArray("peers");
+        int noLoc = 0;
+        if (pa != null) for (int i = 0; i < pa.length(); i++) {
+            JSONObject p = pa.optJSONObject(i);
+            if (p == null || "lost".equals(p.optString("via"))) continue;
+            if (p.has("la")) mapView.pts.add(new Geo.Pt(p.optString("id"), p.optDouble("la"), p.optDouble("lo"), bestRssi(p)));
+            else noLoc++;
+        }
+        LinearLayout box = vbox();
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.setMargins(0, 0, 0, dp(10));
+        box.setLayoutParams(lp);
+        if (mapView.getParent() != null) ((ViewGroup) mapView.getParent()).removeView(mapView);
+        box.addView(mapView, new LinearLayout.LayoutParams(-1, dp(260)));
+        String gps = geo.fix ? "Phone GPS ±" + Math.round(geo.acc) + " m" : "Phone GPS: waiting… (go outside)";
+        box.addView(text("🗺 " + gps + (s.optInt("lfix") == 1 ? " · board has a saved spot" : "")
+                + (noLoc > 0 ? " · " + noLoc + " board(s) without location yet" : ""), 12, false, DIM));
+        box.addView(row(pill("🗺 All boards in Google Maps", CARD2, TXT, v -> openMaps(null))));
+        return box;
+    }
+
+    void openMaps(String id) {
+        JSONObject s = lastStatus;
+        if (s == null) return;
+        double la0 = s.has("la") ? s.optDouble("la") : geo.lat, lo0 = s.has("la") ? s.optDouble("lo") : geo.lon;
+        boolean meOk = s.has("la") || geo.fix;
+        String url;
+        if (id != null) {
+            JSONObject p = peerById(id);
+            if (p == null || !p.has("la")) { toast("Board " + id + " has no location yet"); return; }
+            url = meOk ? String.format(java.util.Locale.US, "https://www.google.com/maps/dir/?api=1&origin=%.5f,%.5f&destination=%.5f,%.5f&travelmode=walking",
+                    la0, lo0, p.optDouble("la"), p.optDouble("lo"))
+                    : String.format(java.util.Locale.US, "https://www.google.com/maps/search/?api=1&query=%.5f,%.5f", p.optDouble("la"), p.optDouble("lo"));
+        } else {
+            StringBuilder wp = new StringBuilder();
+            String last = null;
+            JSONArray pa = s.optJSONArray("peers");
+            if (pa != null) for (int i = 0; i < pa.length(); i++) {
+                JSONObject p = pa.optJSONObject(i);
+                if (p == null || !p.has("la")) continue;
+                String pt = String.format(java.util.Locale.US, "%.5f,%.5f", p.optDouble("la"), p.optDouble("lo"));
+                if (last != null) wp.append(wp.length() > 0 ? "%7C" : "").append(last);
+                last = pt;
+            }
+            if (last == null && !meOk) { toast("No locations yet"); return; }
+            if (last == null) url = String.format(java.util.Locale.US, "https://www.google.com/maps/search/?api=1&query=%.5f,%.5f", la0, lo0);
+            else url = String.format(java.util.Locale.US, "https://www.google.com/maps/dir/?api=1&origin=%.5f,%.5f&destination=%s&travelmode=walking", la0, lo0, last)
+                    + (wp.length() > 0 ? "&waypoints=" + wp : "");
+        }
+        try { startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))); }
+        catch (Exception e) { toast("No maps app or browser"); }
+    }
+
+    void openAim(String id) {
+        if (!connected()) { toast("Not connected"); return; }
+        Dialog d = new Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen);
+        LinearLayout root = vbox();
+        root.setBackgroundColor(BG);
+        root.setPadding(dp(16), dp(24), dp(16), dp(16));
+        root.addView(text("🎯 Aim at " + id, 22, true, TXT));
+        root.addView(text("Point the Yagi, turn slowly, stop where the number is highest. The other board sends fast signals for 60 s "
+                + "(renewed while this is open). Same reading works for both ends.", 12, false, DIM));
+        aimView = new Geo.AimView(this);
+        aimView.geo = geo;
+        aimView.target = id;
+        root.addView(aimView, new LinearLayout.LayoutParams(-1, 0, 1f));
+        final boolean[] beep = {prefs.getBoolean("aimbeep", true)};
+        Button bb = pill(beep[0] ? "🔊 Beep ON" : "🔇 Beep OFF", CARD2, TXT, null);
+        bb.setOnClickListener(v -> {
+            beep[0] = !beep[0];
+            prefs.edit().putBoolean("aimbeep", beep[0]).apply();
+            bb.setText(beep[0] ? "🔊 Beep ON" : "🔇 Beep OFF");
+            if (beep[0]) beeper.start(); else beeper.stop();
+        });
+        root.addView(row(bb,
+                pill("Reset best", CARD2, TXT, v -> { aimView.best = -200; aimView.bestHeading = -1; }),
+                pill("Close", BLUE, Color.WHITE, v -> d.dismiss())));
+        d.setContentView(root);
+        final Runnable[] keep = new Runnable[1];
+        keep[0] = () -> {
+            if (aimView == null) return;
+            send("AIM " + id);
+            ui.postDelayed(keep[0], 45000);
+        };
+        final Runnable[] where = new Runnable[1];
+        where[0] = () -> {   // keep the arrow up to date as you move
+            if (aimView == null) return;
+            JSONObject p = peerById(id);
+            JSONObject s = lastStatus;
+            boolean haveMe = geo.fix || (s != null && s.has("la"));
+            if (p != null && p.has("la") && haveMe) {
+                double la0 = geo.fix ? geo.lat : s.optDouble("la"), lo0 = geo.fix ? geo.lon : s.optDouble("lo");
+                aimView.targetBearing = Geo.bearing(la0, lo0, p.optDouble("la"), p.optDouble("lo"));
+                aimView.targetDist = Geo.dist(la0, lo0, p.optDouble("la"), p.optDouble("lo"));
+            }
+            ui.postDelayed(where[0], 1000);
+        };
+        d.setOnDismissListener(x -> {
+            aimView = null;
+            beeper.stop();
+            ui.removeCallbacks(keep[0]);
+            ui.removeCallbacks(where[0]);
+        });
+        d.show();
+        keep[0].run();
+        where[0].run();
+        if (beep[0]) beeper.start();
+    }
+
+    void logRange(String id, String code, long ms, int here, int there) {
+        JSONObject p = peerById(id);
+        JSONObject s = lastStatus;
+        String dist = "";
+        if (p != null && p.has("la") && s != null && (s.has("la") || geo.fix)) {
+            double la0 = s.has("la") ? s.optDouble("la") : geo.lat, lo0 = s.has("la") ? s.optDouble("lo") : geo.lon;
+            dist = String.valueOf(Math.round(Geo.dist(la0, lo0, p.optDouble("la"), p.optDouble("lo"))));
+        }
+        String time = new java.text.SimpleDateFormat("dd-MM HH:mm:ss", java.util.Locale.US).format(new java.util.Date());
+        String line = time + "," + myBoard + "," + id + "," + Geo.AimView.linkName(code) + "," + (ms < 0 ? "FAIL" : "OK") + ","
+                + (ms < 0 ? "" : ms) + "," + (here != 0 ? here : "") + "," + (there != 0 ? there : "") + "," + dist
+                + (geo.fix ? String.format(java.util.Locale.US, ",%.5f,%.5f", geo.lat, geo.lon) : ",,");
+        String all = prefs.getString("rlog", "");
+        String[] lines = all.isEmpty() ? new String[0] : all.split("\n");
+        StringBuilder b = new StringBuilder();
+        for (int i = Math.max(0, lines.length - 399); i < lines.length; i++) b.append(lines[i]).append("\n");
+        b.append(line);
+        prefs.edit().putString("rlog", b.toString()).apply();
+    }
+
+    void showRangeLog() {
+        String all = prefs.getString("rlog", "");
+        String head = "time,from,to,link,result,ms,dBm_here,dBm_there,distance_m,phone_lat,phone_lon";
+        StringBuilder nice = new StringBuilder();
+        String[] lines = all.isEmpty() ? new String[0] : all.split("\n");
+        for (int i = lines.length - 1; i >= 0 && i >= lines.length - 60; i--) {
+            String[] c = lines[i].split(",", -1);
+            if (c.length < 9) continue;
+            nice.append(c[0]).append("  ").append(c[2]).append(" ").append(c[3]).append(": ").append(c[4])
+                    .append(c[5].isEmpty() ? "" : " " + c[5] + " ms").append(c[6].isEmpty() ? "" : " · " + c[6] + "/" + c[7] + " dBm")
+                    .append(c[8].isEmpty() ? "" : " · " + Geo.fmtDist(Double.parseDouble(c[8]))).append("\n");
+        }
+        TextView tv = text(lines.length == 0 ? "No pings yet. Use the Ping buttons on a board card - every result is saved here with distance and signal."
+                : lines.length + " results (newest first):\n\n" + nice, 12, false, TXT);
+        tv.setTypeface(Typeface.MONOSPACE);
+        ScrollView sv = new ScrollView(this);
+        sv.setPadding(dp(16), dp(8), dp(16), dp(8));
+        sv.addView(tv);
+        new AlertDialog.Builder(this).setTitle("📋 Range test log").setView(sv)
+                .setPositiveButton("Share CSV", (x, y) -> {
+                    Intent i = new Intent(Intent.ACTION_SEND);
+                    i.setType("text/plain");
+                    i.putExtra(Intent.EXTRA_SUBJECT, "C3 range test log");
+                    i.putExtra(Intent.EXTRA_TEXT, head + "\n" + all);
+                    startActivity(Intent.createChooser(i, "Share range log"));
+                })
+                .setNeutralButton("Clear", (x, y) -> confirm("Delete the whole range log?", () -> prefs.edit().remove("rlog").apply()))
+                .setNegativeButton("Close", null).show();
+    }
 
     String linkDot(String name, int rssi, boolean on) {
         return (on ? "🟢 " : "⚪ ") + name + (on && rssi != 0 ? " " + rssi : on ? " on" : " off");
@@ -1669,7 +1894,7 @@ public class MainActivity extends Activity {
         if (cmd.isEmpty()) return;
         if (!connected()) { toast("Not connected"); return; }
         final String c = cmd;
-        boolean quiet = c.equals("GET") || (c.startsWith("FILE ") && !c.matches("^FILE \\S+ \\S+ 0 .*"));
+        boolean quiet = c.equals("GET") || c.startsWith("LOC ") || c.startsWith("AIM ") || (c.startsWith("FILE ") && !c.matches("^FILE \\S+ \\S+ 0 .*"));
         if (!quiet) log("> " + c.replaceAll("^(RCMD \\S+ )\\S+", "$1****") + "   [phone → board by " + (tcpUp ? "Wi-Fi" : "Bluetooth") + "]");
         if (tcpUp) {
             io.execute(() -> { tcpWrite(c); if (onSent != null) ui.post(onSent); });
@@ -1714,6 +1939,8 @@ public class MainActivity extends Activity {
         public void run() {
             if (ready && gatt != null) enqueue(() -> { if (gatt == null || !gatt.readRemoteRssi()) opDone(); });
             if (connected() && pollCount++ % 3 == 0) send("GET");
+            if (connected() && pollCount % 4 == 0 && geo.fix && prefs.getBoolean("shareloc", true))
+                send(String.format(java.util.Locale.US, "LOC %.5f,%.5f", geo.lat, geo.lon));
             radar.tick();
             ui.postDelayed(this, 1500);
         }
@@ -1893,6 +2120,14 @@ public class MainActivity extends Activity {
                     log(s);
                     break;
                 }
+                case "aim": {
+                    if (aimView != null && o.optString("id").equals(aimView.target)) {
+                        aimView.reading(o.optString("link"), o.optInt("rssi"));
+                        beeper.rssi = o.optInt("rssi");
+                        beeper.lastAt = System.currentTimeMillis();
+                    }
+                    break;
+                }
                 case "lping": {
                     String id = o.optString("id"), code = o.optString("link");
                     long ms = o.optLong("ms");
@@ -1900,6 +2135,7 @@ public class MainActivity extends Activity {
                             : "✓ " + ms + " ms" + (o.optInt("rssi") != 0 ? " · here " + o.optInt("rssi") + " / there " + o.optInt("rr") + " dBm" : "");
                     lpingRes.put(id + "|" + code, r);
                     log("Ping " + id + " over " + code + ": " + r);
+                    logRange(id, code, ms, o.optInt("rssi"), o.optInt("rr"));
                     renderBoardsAgain();
                     break;
                 }
