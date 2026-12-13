@@ -172,7 +172,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.19"
+#define FW_VERSION "3.20"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -1142,8 +1142,24 @@ String radarErr;
 uint32_t radarUntil = 0, radarLastPing = 0, radarLastReport = 0;
 uint8_t radarMacs[RADAR_LINKS][6];
 volatile int radarMacN = 0;
-struct CsiItem { uint8_t mac[6]; int8_t rssi; uint8_t amp[RADAR_SC]; };
+struct CsiItem { uint8_t mac[6]; int8_t rssi; uint8_t amp[RADAR_SC]; uint32_t t; };
 QueueHandle_t csiQueue;
+// Fast radar: boards join the phone's hotspot and stream every CSI measurement (52 sub-channels) to the
+// phone by UDP; Bluetooth Long Range listening pauses so Wi-Fi gets the whole radio. The phone's own
+// packets are measured too (the phone becomes one end of a sensing line, id FFFF).
+#define FAST_PORT 4211        // board -> phone
+#define FAST_PING_PORT 4212   // phone -> board (only for its CSI)
+bool fastOn = false;
+String fastSsid, fastPass;
+uint32_t fastBegin = 0, fastLastHello = 0, fastLastFlush = 0, fastLastErr = 0;
+WiFiUDP fastUdp;
+bool fastUdpOpen = false;
+uint8_t fastBuf[1400];
+int fastLen = 0, fastCount = 0;
+uint16_t fastSeq = 0;
+uint8_t phoneMac[6];
+bool phoneMacOk = false;
+uint32_t fastSent = 0;
 
 void csiCallback(void *ctx, wifi_csi_info_t *info) {
   if (!radarOn || !info || !info->buf || info->len < 128) return;
@@ -1153,6 +1169,7 @@ void csiCallback(void *ctx, wifi_csi_info_t *info) {
   CsiItem c;
   memcpy(c.mac, info->mac, 6);
   c.rssi = info->rx_ctrl.rssi;
+  c.t = millis();
   const int8_t *b = info->buf;
   int k = 0;
   for (int sc = 1; sc < 64 && k < RADAR_SC; sc++) {
@@ -1181,7 +1198,8 @@ void radarSetPeerRate(const uint8_t *mac, bool fast) {
 
 String radarStateJson() {
   return "{\"t\":\"rstate\",\"on\":" + String(radarOn ? 1 : 0) + ",\"ids\":" + q(radarIds) + ",\"rate\":" +
-         String(radarRate) + ",\"ctrl\":" + q(hexId(radarCtrl)) + ",\"err\":" + q(radarErr) + ",\"me\":" + q(hexId(cfg.id)) + "}\n";
+         String(radarRate) + ",\"ctrl\":" + q(hexId(radarCtrl)) + ",\"err\":" + q(radarErr) + ",\"me\":" + q(hexId(cfg.id)) + ",\"fast\":" + String(fastOn ? 1 : 0) +
+         ",\"joined\":" + String(fastOn && WiFi.isConnected() ? 1 : 0) + "}\n";
 }
 
 void radarStop() {
@@ -1195,12 +1213,26 @@ void radarStop() {
   radarOn = false;
   radarMacN = 0;
   for (auto &l : rlinks) l = RadarLink();
+  if (fastOn) {
+    fastOn = false;
+    phoneMacOk = false;
+    if (fastUdpOpen) { fastUdp.stop(); fastUdpOpen = false; }
+    WiFi.disconnect(false, true);          // leave the phone hotspot; linkTask brings our channel back
+    radioBusyUntil = millis() + 500;       // Bluetooth Long Range listening resumes
+    Serial.println("[radar] fast radar off - back to the long-range mesh");
+  }
 }
 
 // body: on|ctrl|rate|id,id,...   or   off|ctrl
+String unhex(const String &h) {
+  String o;
+  for (int i = 0; i + 1 < (int)h.length(); i += 2) o += (char) strtoul(h.substring(i, i + 2).c_str(), nullptr, 16);
+  return o;
+}
+
 void radarApply(const String &body) {
-  String b[4];
-  int n = splitBar(body, b, 4);
+  String b[7];
+  int n = splitBar(body, b, 7);
   if (b[0] != "on" || n < 4) {
     if (radarOn) { radarStop(); radarErr = ""; toAll(radarStateJson()); }
     return;
@@ -1210,13 +1242,27 @@ void radarApply(const String &body) {
     if (radarOn) { radarStop(); toAll(radarStateJson()); }
     return;
   }
-  bool fresh = !radarOn || radarIds != b[3];
+  bool wantFast = n >= 7 && b[4] == "fast" && cfg.wifiOn;
+  bool fresh = !radarOn || radarIds != b[3] || wantFast != fastOn;
   if (fresh) radarStop();
   radarCtrl = parseId(b[1]);
   radarRate = constrain(b[2].toInt(), 5, 50);
   radarIds = b[3];
   radarUntil = millis() + 10UL * 60 * 1000;   // auto off after 10 min without refresh
+  if (fastOn) radioBusyUntil = radarUntil;
   if (!fresh) return;
+  if (wantFast) {
+    fastSsid = unhex(b[5]);
+    fastPass = unhex(b[6]);
+    fastOn = true;
+    radioBusyUntil = radarUntil;            // Bluetooth Long Range listening pauses
+    nearTarget = 0;
+    WiFi.disconnect(false, false);
+    WiFi.begin(fastSsid.c_str(), fastPass.length() >= 8 ? fastPass.c_str() : nullptr);
+    fastBegin = millis();
+    fastLen = 0; fastCount = 0;
+    Serial.printf("[radar] fast radar: joining phone hotspot \"%s\"\n", fastSsid.c_str());
+  }
 
   int li = 0, start = 0;
   while (start < (int)b[3].length() && li < RADAR_LINKS) {
@@ -1267,7 +1313,37 @@ void radarTask() {
     }
     if (l.hasMac && m < RADAR_LINKS) memcpy(radarMacs[m++], l.mac, 6);
   }
+  if (fastOn && WiFi.isConnected()) {
+    if (!phoneMacOk) {
+      const uint8_t *bs = WiFi.BSSID();
+      if (bs) { memcpy(phoneMac, bs, 6); phoneMacOk = true; }
+      if (!fastUdpOpen) { fastUdp.begin(FAST_PING_PORT); fastUdpOpen = true; }
+      Serial.printf("[radar] joined phone hotspot, phone at %s\n", WiFi.gatewayIP().toString().c_str());
+      radarErr = "";
+      toAll(radarStateJson());
+    }
+    if (phoneMacOk && m < RADAR_LINKS) memcpy(radarMacs[m++], phoneMac, 6);
+  } else if (fastOn) {
+    phoneMacOk = false;
+    if (now - fastBegin > 15000 && now - fastLastErr > 15000) {
+      fastLastErr = now;
+      radarErr = "cannot join phone hotspot \"" + fastSsid + "\" - is it on, 2.4 GHz, right password?";
+      toAll(radarStateJson());
+      WiFi.disconnect(false, false);
+      WiFi.begin(fastSsid.c_str(), fastPass.length() >= 8 ? fastPass.c_str() : nullptr);
+    }
+  }
   radarMacN = m;
+  if (fastOn && fastUdpOpen) {          // drain the phone's pings (we only need their CSI)
+    while (fastUdp.parsePacket() > 0) { uint8_t junk[64]; fastUdp.read(junk, sizeof(junk)); }
+    if (now - fastLastHello > 1000 && WiFi.isConnected()) {   // tell the phone who and where we are
+      fastLastHello = now;
+      String h = "CH" + hexId(cfg.id) + "|" + cfg.nick + "|" + String(radarRate) + "|" + String(fastSent);
+      fastUdp.beginPacket(WiFi.gatewayIP(), FAST_PORT);
+      fastUdp.write((const uint8_t *)h.c_str(), h.length());
+      fastUdp.endPacket();
+    }
+  }
 
   // pings
   if (now - radarLastPing >= (uint32_t)(1000 / radarRate)) {
@@ -1281,6 +1357,22 @@ void radarTask() {
   while (xQueueReceive(csiQueue, &c, 0) == pdTRUE) {
     RadarLink *L = nullptr;
     for (auto &l : rlinks) if (l.hasMac && !memcmp(l.mac, c.mac, 6)) L = &l;
+    bool fromPhone = phoneMacOk && !memcmp(phoneMac, c.mac, 6);
+    if (fastOn && fastUdpOpen && WiFi.isConnected() && (L || fromPhone)) {
+      // raw record: tx(2) rx(2) seq(2) t(4) rssi(1) amp(52) = 63 bytes
+      if (fastLen == 0) { fastBuf[0] = 'C'; fastBuf[1] = 'S'; fastBuf[2] = 1; fastLen = 3; }
+      uint16_t tx = fromPhone ? 0xFFFF : L->id;
+      uint8_t *r = fastBuf + fastLen;
+      r[0] = tx >> 8; r[1] = tx; r[2] = cfg.id >> 8; r[3] = cfg.id; r[4] = fastSeq >> 8; r[5] = fastSeq; fastSeq++;
+      r[6] = c.t >> 24; r[7] = c.t >> 16; r[8] = c.t >> 8; r[9] = c.t; r[10] = (uint8_t) c.rssi;
+      memcpy(r + 11, c.amp, RADAR_SC);
+      fastLen += 11 + RADAR_SC;
+      fastCount++;
+      if (fastLen + 11 + RADAR_SC > (int) sizeof(fastBuf)) {
+        fastUdp.beginPacket(WiFi.gatewayIP(), FAST_PORT); fastUdp.write(fastBuf, fastLen); fastUdp.endPacket();
+        fastSent += fastCount; fastLen = 0; fastCount = 0; fastLastFlush = now;
+      }
+    }
     if (!L) continue;
     float a[RADAR_SC], ma = 0, mr = 0;
     for (int i = 0; i < RADAR_SC; i++) { a[i] = c.amp[i]; ma += a[i]; }
@@ -1305,6 +1397,11 @@ void radarTask() {
       for (int i = s0; i < s1; i++) sum += a[i];
       L->amp16[g] += sum / (s1 - s0);
     }
+  }
+
+  if (fastOn && fastLen > 3 && now - fastLastFlush >= 40 && fastUdpOpen && WiFi.isConnected()) {
+    fastUdp.beginPacket(WiFi.gatewayIP(), FAST_PORT); fastUdp.write(fastBuf, fastLen); fastUdp.endPacket();
+    fastSent += fastCount; fastLen = 0; fastCount = 0; fastLastFlush = now;
   }
 
   // report every 0.5 s
@@ -1372,6 +1469,7 @@ void linkTask() {
   h.body = cfg.nick + "|" + cfg.ssid + "|" + locStr();
   radioSend(h);   // ESP-NOW and/or Bluetooth LR
   if (!cfg.wifiOn) return;   // Far mode: no Wi-Fi work below
+  if (fastOn) return;        // fast radar: staying on the phone's hotspot
 
   if (nearTarget && WiFi.isConnected()) findPeer(nearTarget, true)->ip = WiFi.gatewayIP();
   // hello over the Wi-Fi link too, so both sides know it works
@@ -1591,7 +1689,18 @@ void handleCommand(int u, String line) {
     }
     ids.toUpperCase();
     if (a == "state") { sendUser(u, radarStateJson()); return; }
-    String body = (a == "on") ? "on|" + hexId(cfg.id) + "|" + rate + "|" + ids : "off|" + hexId(cfg.id);
+    String fastExtra;
+    if (a == "fast") {   // RADAR fast <ids> <rate> <ssid hex> <pass hex>
+      int s1 = rate.indexOf(' ');
+      String r3 = s1 > 0 ? rate.substring(s1 + 1) : "";
+      rate = s1 > 0 ? rate.substring(0, s1) : rate;
+      int s2 = r3.indexOf(' ');
+      String sh = s2 > 0 ? r3.substring(0, s2) : r3, ph = s2 > 0 ? r3.substring(s2 + 1) : "";
+      if (sh.length() < 2) { sendUser(u, err("use: RADAR fast ids rate ssidhex passhex")); return; }
+      fastExtra = "|fast|" + sh + "|" + ph;
+      a = "on";
+    }
+    String body = (a == "on") ? "on|" + hexId(cfg.id) + "|" + rate + "|" + ids + fastExtra : "off|" + hexId(cfg.id);
     sendNew('Z', 0, body);     // tell the other boards
     radarApply(body);          // and this board
     if (!radarOn) sendUser(u, radarStateJson());

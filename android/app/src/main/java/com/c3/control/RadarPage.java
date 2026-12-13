@@ -75,6 +75,7 @@ class RadarPage {
     String state = "STILL";
     String boardsSig = "";
     String chartLink = "";                     // "" = whole room
+    FastRadar fast;
     final boolean[] show = {true, true, true, true, false, false};   // score, turbulence MVS, change, wander, jitter, rssi std
 
     static final int CAP = 3600;               // 30 min at 2 reports / s
@@ -176,6 +177,12 @@ class RadarPage {
                 a.pill("■ Stop", MainActivity.RED, Color.BLACK, v -> stop())));
         tStatus = a.text("Radar off", 13, false, MainActivity.DIM);
         c1.addView(tStatus);
+        c1.addView(a.row(a.pill("🚀 Fast radar · full screen · 3D (phone hotspot)", MainActivity.ORANGE, Color.BLACK, v -> {
+            if (fast == null) fast = new FastRadar(a, this);
+            fast.open();
+        })));
+        c1.addView(a.text("Fast radar: boards join this phone's hotspot and stream every Wi-Fi measurement to the phone, "
+                + "which does the heavy maths (spectrogram, breathing, 3D room). Firmware 3.20+.", 11, false, MainActivity.DIM));
 
         // --- live state
         LinearLayout c2 = a.group(p, "Room");
@@ -380,6 +387,7 @@ class RadarPage {
     }
 
     void onState(JSONObject o) {
+        if (fast != null) fast.onState(o);
         boolean on = o.optInt("on") == 1;
         String err = o.optString("err");
         if (on) {
