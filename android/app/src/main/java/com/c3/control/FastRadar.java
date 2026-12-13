@@ -228,7 +228,7 @@ class FastRadar {
                 "Spectrogram of the selected link: height = how fast something moves (Hz), colour = strength. Walking fills higher rows; a fan shows as a steady horizontal line.",
                 "All 52 Wi-Fi sub-channels of the selected link over time (normalised, change from the mean). Stripes = movement; calm = still.",
                 "Breathing (stay still 1-3 m from the line between two nodes): sub-channels with the clearest 0.1-0.6 Hz rhythm vote. Needs ~20 s of stillness.",
-                "Your room in 3D: nodes, links (glow = movement) and the floor heat map where lines overlap. Drag to turn, pinch to zoom. Set the room size and node positions below."};
+                "Your hall in 3D: walls, furniture (assumed), fan, boards, router and links. Floor glows where links see movement; the figure walks there. Dashed lines = reflections. Drag = turn, pinch = zoom, double tap = next view."};
         tInfo.setText(info[k]);
     }
 
@@ -777,6 +777,10 @@ class FastRadar {
             box.addView(e);
             pos.add(e);
         }
+        box.addView(a.text("3D view", 12, true, MainActivity.TXT));
+        box.addView(a.check("Furniture (assumed: sofa, table, TV, door, window)", "rmFurn", true));
+        box.addView(a.check("Ceiling fan in the middle", "rmFan", true));
+        box.addView(a.check("Show reflections (wall / floor / ceiling paths)", "rmRefl", true));
         android.widget.ScrollView sv = new android.widget.ScrollView(a);
         sv.addView(box);
         new android.app.AlertDialog.Builder(a).setTitle("📐 Room & positions").setView(sv)
@@ -1085,31 +1089,54 @@ class FastRadar {
         }
     }
 
-    /** simple 3D: perspective drawing of the room box, nodes, links, floor heat (radio tomography) */
+    /**
+     * 3D model of the hall (default 24 x 11 ft): shaded walls, floor, assumed furniture, ceiling fan,
+     * boards, router, radio links with their wall/floor reflections, the floor heat map (radio tomography)
+     * and a person figure that walks to where the links see movement.
+     * Cut-away view: the two walls nearest the camera are hidden. Drag = turn, pinch = zoom, double tap = next view.
+     */
     static class Room3D extends View {
         final FastRadar f;
         final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         final float dn;
-        float yaw = -0.6f, pitch = 0.55f, zoom = 1f;
+        float yaw = -0.45f, elev = 0.62f, zoom = 1f;
         float lx, ly;
+        int preset = 0;
         final ScaleGestureDetector sg;
+        final GestureDetector gd;
+        float pX = -1, pY = -1, pA = 0, pAng = 0, walk = 0, fanAng = 0;
+        final java.util.ArrayDeque<float[]> trail = new java.util.ArrayDeque<>();
+        long lastTrail;
+
+        static class Poly { float[] sx, sy; float depth; int color; }
+        final List<Poly> polys = new ArrayList<>();
 
         Room3D(Context c, FastRadar f) {
             super(c);
             this.f = f;
             dn = c.getResources().getDisplayMetrics().density;
             sg = new ScaleGestureDetector(c, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
-                @Override public boolean onScale(ScaleGestureDetector d) { zoom = Math.max(0.4f, Math.min(3f, zoom * d.getScaleFactor())); invalidate(); return true; }
+                @Override public boolean onScale(ScaleGestureDetector d) { zoom = Math.max(0.5f, Math.min(4f, zoom * d.getScaleFactor())); invalidate(); return true; }
+            });
+            gd = new GestureDetector(c, new GestureDetector.SimpleOnGestureListener() {
+                @Override public boolean onDoubleTap(MotionEvent e) {
+                    preset = (preset + 1) % 4;
+                    float[][] v = {{-0.45f, 0.62f}, {0f, 1.5f}, {0.45f, 0.62f}, {0f, 0.22f}};
+                    yaw = v[preset][0]; elev = v[preset][1]; zoom = 1f;
+                    invalidate();
+                    return true;
+                }
             });
         }
 
         @Override public boolean onTouchEvent(MotionEvent e) {
             sg.onTouchEvent(e);
+            gd.onTouchEvent(e);
             if (e.getPointerCount() == 1 && !sg.isInProgress()) {
                 if (e.getActionMasked() == MotionEvent.ACTION_DOWN) { lx = e.getX(); ly = e.getY(); }
                 else if (e.getActionMasked() == MotionEvent.ACTION_MOVE) {
                     yaw += (e.getX() - lx) * 0.008f;
-                    pitch = Math.max(0.05f, Math.min(1.45f, pitch + (e.getY() - ly) * 0.006f));
+                    elev = Math.max(0.1f, Math.min(1.5f, elev + (e.getY() - ly) * 0.006f));
                     lx = e.getX(); ly = e.getY();
                     invalidate();
                 }
@@ -1117,39 +1144,116 @@ class FastRadar {
             return true;
         }
 
-        float cx, cy, scale, L, W, H;
+        float cx, cy, scale, L, W, H, camD, cosY, sinY, cosE, sinE;
 
-        /** world (x along, y across, z up; room centred) -> screen x, y, depth */
+        /** world (x along the room, y across, z up) -> screen x, y, depth (bigger = farther) */
         float[] proj(float x, float y, float z) {
-            x -= L / 2; y -= W / 2; z -= H / 3;
-            float cxr = (float) (x * Math.cos(yaw) - y * Math.sin(yaw)), cyr = (float) (x * Math.sin(yaw) + y * Math.cos(yaw));
-            float dep = (float) (cyr * Math.cos(pitch) + z * Math.sin(pitch));
-            float up = (float) (z * Math.cos(pitch) - cyr * Math.sin(pitch));
-            float camD = Math.max(L, W) * 2.2f;
-            float s = camD / (camD + dep);
-            return new float[]{cx + cxr * scale * s, cy - up * scale * s, dep};
+            x -= L / 2; y -= W / 2; z -= H * 0.3f;
+            float xr = x * cosY - y * sinY, yr = x * sinY + y * cosY;
+            float dep = yr * cosE - z * sinE, up = yr * sinE + z * cosE;
+            float s = camD / Math.max(0.2f, camD + dep);
+            return new float[]{cx + xr * scale * s, cy - up * scale * s, dep};
+        }
+
+        /** < 0: a face with this normal looks at the camera */
+        float facing(float nx, float ny, float nz) { return (nx * sinY + ny * cosY) * cosE - nz * sinE; }
+
+        static int cl(float v) { return Math.max(0, Math.min(255, Math.round(v))); }
+
+        int shade(int col, float nx, float ny, float nz) {
+            float d = nx * 0.35f - ny * 0.45f + nz * 0.82f;
+            float k = 0.58f + 0.42f * Math.max(0, d);
+            return Color.argb(Color.alpha(col), cl(Color.red(col) * k), cl(Color.green(col) * k), cl(Color.blue(col) * k));
+        }
+
+        void quad(float[][] pts, int col, float nx, float ny, float nz, boolean cull) {
+            if (cull && facing(nx, ny, nz) >= 0) return;
+            Poly q = new Poly();
+            q.sx = new float[pts.length]; q.sy = new float[pts.length];
+            float d = 0;
+            for (int i = 0; i < pts.length; i++) {
+                float[] s = proj(pts[i][0], pts[i][1], pts[i][2]);
+                q.sx[i] = s[0]; q.sy[i] = s[1]; d += s[2];
+            }
+            q.depth = d / pts.length;
+            q.color = shade(col, nx, ny, nz);
+            polys.add(q);
+        }
+
+        /** box centred at (x, y), half sizes hx/hy, turned by ang (radians), from z0 to z1 */
+        void rbox(float x, float y, float hx, float hy, float z0, float z1, float ang, int col) {
+            float c = (float) Math.cos(ang), s = (float) Math.sin(ang);
+            float[][] k = new float[4][];
+            float[][] loc = {{-hx, -hy}, {hx, -hy}, {hx, hy}, {-hx, hy}};
+            for (int i = 0; i < 4; i++) k[i] = new float[]{x + loc[i][0] * c - loc[i][1] * s, y + loc[i][0] * s + loc[i][1] * c};
+            quad(new float[][]{{k[0][0], k[0][1], z1}, {k[1][0], k[1][1], z1}, {k[2][0], k[2][1], z1}, {k[3][0], k[3][1], z1}}, col, 0, 0, 1, true);
+            quad(new float[][]{{k[0][0], k[0][1], z0}, {k[1][0], k[1][1], z0}, {k[1][0], k[1][1], z1}, {k[0][0], k[0][1], z1}}, col, s, -c, 0, true);
+            quad(new float[][]{{k[1][0], k[1][1], z0}, {k[2][0], k[2][1], z0}, {k[2][0], k[2][1], z1}, {k[1][0], k[1][1], z1}}, col, c, s, 0, true);
+            quad(new float[][]{{k[2][0], k[2][1], z0}, {k[3][0], k[3][1], z0}, {k[3][0], k[3][1], z1}, {k[2][0], k[2][1], z1}}, col, -s, c, 0, true);
+            quad(new float[][]{{k[3][0], k[3][1], z0}, {k[0][0], k[0][1], z0}, {k[0][0], k[0][1], z1}, {k[3][0], k[3][1], z1}}, col, -c, -s, 0, true);
+        }
+
+        void box(float x0, float y0, float z0, float x1, float y1, float z1, int col) {
+            rbox((x0 + x1) / 2, (y0 + y1) / 2, Math.abs(x1 - x0) / 2, Math.abs(y1 - y0) / 2, z0, z1, 0, col);
+        }
+
+        void flush(Canvas c) {
+            java.util.Collections.sort(polys, (a, b) -> Float.compare(b.depth, a.depth));
+            Path path = new Path();
+            for (Poly q : polys) {
+                path.reset();
+                path.moveTo(q.sx[0], q.sy[0]);
+                for (int i = 1; i < q.sx.length; i++) path.lineTo(q.sx[i], q.sy[i]);
+                path.close();
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(q.color);
+                c.drawPath(path, p);
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(0.8f * dn);
+                p.setColor(Color.argb(Math.min(140, Color.alpha(q.color)), 10, 14, 20));
+                c.drawPath(path, p);
+            }
+            polys.clear();
         }
 
         void line(Canvas c, float[] a, float[] b) { c.drawLine(a[0], a[1], b[0], b[1], p); }
 
+        /** flat shape on a wall or floor, drawn right away (room shell is always behind the contents) */
+        void decal(Canvas c, float[][] pts, int col) {
+            Path path = new Path();
+            for (int i = 0; i < pts.length; i++) {
+                float[] s = proj(pts[i][0], pts[i][1], pts[i][2]);
+                if (i == 0) path.moveTo(s[0], s[1]); else path.lineTo(s[0], s[1]);
+            }
+            path.close();
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(col);
+            c.drawPath(path, p);
+        }
+
         @Override protected void onDraw(Canvas c) {
             float w = getWidth(), h = getHeight();
+            p.setPathEffect(null);
             p.setStyle(Paint.Style.FILL);
-            p.setColor(Color.rgb(14, 20, 27));
+            p.setColor(Color.rgb(12, 17, 23));
             c.drawRoundRect(0, 0, w, h, 12 * dn, 12 * dn, p);
             L = f.roomL(); W = f.roomW(); H = f.roomH();
-            cx = w / 2; cy = h * 0.55f;
-            scale = Math.min(w, h) / Math.max(L, W) * 0.85f * zoom;
+            cosY = (float) Math.cos(yaw); sinY = (float) Math.sin(yaw);
+            cosE = (float) Math.cos(elev); sinE = (float) Math.sin(elev);
+            cx = w / 2; cy = h * 0.58f;
+            camD = Math.max(L, W) * 2.4f;
+            scale = Math.min(w / (L * 1.15f), h / (Math.max(W, H) * 1.9f)) * zoom;
+            boolean furn = f.a.prefs.getBoolean("rmFurn", true), fan = f.a.prefs.getBoolean("rmFan", true),
+                    refl = f.a.prefs.getBoolean("rmRefl", true);
 
             List<String> ns = f.nodes();
             Map<String, float[]> pos = new LinkedHashMap<>();
             for (int i = 0; i < ns.size(); i++) pos.put(ns.get(i), f.nodePos(ns.get(i), i, ns.size()));
 
-            // floor heat map: every link with movement adds an ellipse around its line
-            int gx = 36, gy = Math.max(10, Math.round(36 * W / L));
+            // ---- links and floor heat (radio tomography: movement near a link's line raises that link)
+            int gx = 40, gy = Math.max(10, Math.round(40 * W / L));
             float[][] heat = new float[gx][gy];
-            float hmax = 0;
-            List<float[]> act = new ArrayList<>();   // x1,y1,x2,y2,strength
+            List<float[]> act = new ArrayList<>();   // x1,y1,x2,y2,strength,z1,z2
             synchronized (f.lock) {
                 Map<String, Float> pair = new LinkedHashMap<>();
                 long now = System.currentTimeMillis();
@@ -1166,76 +1270,216 @@ class FastRadar {
                     act.add(new float[]{A[0], A[1], B[0], B[1], e.getValue(), A[2], B[2]});
                 }
             }
-            float T = f.r.limit() * 0.45f;
+            float lim = f.r.limit(), T = lim * 0.45f, best = 0, hmax = 0;
             for (float[] k : act) {
+                best = Math.max(best, k[4]);
                 float s = Math.max(0, k[4] - T);
                 if (s <= 0) continue;
                 float dAB = (float) Math.hypot(k[2] - k[0], k[3] - k[1]);
                 for (int i = 0; i < gx; i++) for (int j = 0; j < gy; j++) {
                     float x = (i + 0.5f) * L / gx, y = (j + 0.5f) * W / gy;
-                    float ex = (float) (Math.hypot(x - k[0], y - k[1]) + Math.hypot(x - k[2], y - k[3])) - dAB;   // excess path
+                    float ex = (float) (Math.hypot(x - k[0], y - k[1]) + Math.hypot(x - k[2], y - k[3])) - dAB;
                     heat[i][j] += s * (float) Math.exp(-ex * ex / (2 * 0.35f * 0.35f));
                 }
             }
             int bi = 0, bj = 0;
             for (int i = 0; i < gx; i++) for (int j = 0; j < gy; j++) if (heat[i][j] > hmax) { hmax = heat[i][j]; bi = i; bj = j; }
-            // floor cells
+
+            // ---- person: glide towards the hot spot, fade when quiet
+            boolean moving = hmax > 0.5f;
+            if (moving) {
+                float tx = (bi + 0.5f) * L / gx, ty = (bj + 0.5f) * W / gy;
+                if (pX < 0) { pX = tx; pY = ty; }
+                float dx = tx - pX, dy = ty - pY;
+                float d = (float) Math.hypot(dx, dy);
+                if (d > 0.05f) pAng = (float) Math.atan2(dy, dx);
+                float step = Math.min(d, 0.06f);
+                if (d > 0) { pX += dx / d * step; pY += dy / d * step; }
+                walk += 0.12f + Math.min(0.25f, d * 0.5f);
+                pA = Math.min(1f, pA + 0.08f);
+                long now = System.currentTimeMillis();
+                if (now - lastTrail > 300) { trail.addLast(new float[]{pX, pY}); if (trail.size() > 40) trail.removeFirst(); lastTrail = now; }
+            } else {
+                pA = Math.max(0f, pA - 0.015f);
+                if (pA == 0 && trail.size() > 0 && System.currentTimeMillis() - lastTrail > 1500) { trail.removeFirst(); lastTrail = System.currentTimeMillis(); }
+            }
+
+            // ---- floor: tiles
+            int tiles = 0;
+            for (float x = 0; x < L - 0.001f; x += 0.6f) {
+                int r = 0;
+                for (float y = 0; y < W - 0.001f; y += 0.6f) {
+                    float x1 = Math.min(L, x + 0.6f), y1 = Math.min(W, y + 0.6f);
+                    decal(c, new float[][]{{x, y, 0}, {x1, y, 0}, {x1, y1, 0}, {x, y1, 0}},
+                            ((tiles + r) & 1) == 0 ? Color.rgb(46, 52, 60) : Color.rgb(52, 58, 67));
+                    r++;
+                }
+                tiles++;
+            }
+            // ---- far walls (the two near walls are cut away)
+            int wallC = Color.rgb(70, 78, 90);
+            boolean wY0 = facing(0, 1, 0) < 0, wYW = facing(0, -1, 0) < 0, wX0 = facing(1, 0, 0) < 0, wXL = facing(-1, 0, 0) < 0;
+            if (wY0) decal(c, new float[][]{{0, 0, 0}, {L, 0, 0}, {L, 0, H}, {0, 0, H}}, shade(wallC, 0, 1, 0));
+            if (wYW) decal(c, new float[][]{{0, W, 0}, {L, W, 0}, {L, W, H}, {0, W, H}}, shade(wallC, 0, -1, 0));
+            if (wX0) decal(c, new float[][]{{0, 0, 0}, {0, W, 0}, {0, W, H}, {0, 0, H}}, shade(wallC, 1, 0, 0));
+            if (wXL) decal(c, new float[][]{{L, 0, 0}, {L, W, 0}, {L, W, H}, {L, 0, H}}, shade(wallC, -1, 0, 0));
+            if (furn) {
+                float sx0 = Math.min(L * 0.30f, Math.max(0.3f, L - 3f));
+                if (wYW) {   // door near the entrance, tube light
+                    decal(c, new float[][]{{0.25f, W, 0}, {1.15f, W, 0}, {1.15f, W, 2.1f}, {0.25f, W, 2.1f}}, Color.rgb(112, 80, 54));
+                    decal(c, new float[][]{{1.0f, W, 1.0f}, {1.06f, W, 1.0f}, {1.06f, W, 1.06f}, {1.0f, W, 1.06f}}, Color.rgb(220, 190, 90));
+                    decal(c, new float[][]{{L / 2 - 0.6f, W, H - 0.45f}, {L / 2 + 0.6f, W, H - 0.45f}, {L / 2 + 0.6f, W, H - 0.38f}, {L / 2 - 0.6f, W, H - 0.38f}}, Color.rgb(235, 240, 230));
+                }
+                if (wY0) {   // window
+                    float x0 = Math.min(L * 0.66f, L - 1.4f);
+                    decal(c, new float[][]{{x0, 0, 0.9f}, {x0 + 1.2f, 0, 0.9f}, {x0 + 1.2f, 0, 2.1f}, {x0, 0, 2.1f}}, Color.rgb(150, 160, 170));
+                    decal(c, new float[][]{{x0 + 0.06f, 0, 0.96f}, {x0 + 1.14f, 0, 0.96f}, {x0 + 1.14f, 0, 2.04f}, {x0 + 0.06f, 0, 2.04f}}, Color.rgb(60, 110, 150));
+                }
+                // rug under the centre table
+                float tcx = sx0 + 1.0f;
+                decal(c, new float[][]{{tcx - 1.0f, W * 0.18f, 0.003f}, {tcx + 1.0f, W * 0.18f, 0.003f}, {tcx + 1.0f, W * 0.72f, 0.003f}, {tcx - 1.0f, W * 0.72f, 0.003f}}, Color.rgb(92, 58, 70));
+            }
+            // ---- heat on the floor
             for (int i = 0; i < gx; i++) for (int j = 0; j < gy; j++) {
                 float t = hmax > 0 ? heat[i][j] / hmax : 0;
-                float[] q0 = proj(i * L / gx, j * W / gy, 0), q1 = proj((i + 1) * L / gx, j * W / gy, 0),
-                        q2 = proj((i + 1) * L / gx, (j + 1) * W / gy, 0), q3 = proj(i * L / gx, (j + 1) * W / gy, 0);
-                Path cell = new Path();
-                cell.moveTo(q0[0], q0[1]); cell.lineTo(q1[0], q1[1]); cell.lineTo(q2[0], q2[1]); cell.lineTo(q3[0], q3[1]); cell.close();
-                p.setStyle(Paint.Style.FILL);
-                p.setColor(t > 0.05f ? Color.argb((int) (60 + 170 * t), 255, (int) (200 - 140 * t), 60) : Color.rgb(24, 32, 42));
-                c.drawPath(cell, p);
+                if (t < 0.08f || hmax < 0.3f) continue;
+                float x0 = i * L / gx, y0 = j * W / gy, x1 = (i + 1) * L / gx, y1 = (j + 1) * W / gy;
+                decal(c, new float[][]{{x0, y0, 0.006f}, {x1, y0, 0.006f}, {x1, y1, 0.006f}, {x0, y1, 0.006f}},
+                        Color.argb((int) (40 + 170 * t), 255, (int) (210 - 150 * t), 60));
             }
-            // room edges
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(1.5f * dn);
-            p.setColor(Color.rgb(80, 96, 112));
-            float[][] cr = {{0, 0, 0}, {L, 0, 0}, {L, W, 0}, {0, W, 0}, {0, 0, H}, {L, 0, H}, {L, W, H}, {0, W, H}};
-            float[][] q = new float[8][];
-            for (int i = 0; i < 8; i++) q[i] = proj(cr[i][0], cr[i][1], cr[i][2]);
-            int[][] edges = {{0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6}, {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
-            for (int[] e : edges) line(c, q[e[0]], q[e[1]]);
-            // links
+            // ---- footprints of recent movement
+            int ti = 0;
+            for (float[] q : trail) {
+                float[] s = proj(q[0], q[1], 0.01f);
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(Color.argb(30 + 150 * ti / Math.max(1, trail.size()), 255, 170, 90));
+                c.drawCircle(s[0], s[1], 2.5f * dn * Math.max(0.6f, zoom), p);
+                ti++;
+            }
+
+            // ---- 3D objects (depth-sorted)
+            if (furn) {
+                float sx0 = Math.min(L * 0.30f, Math.max(0.3f, L - 3f)), sx1 = Math.min(L - 0.2f, sx0 + 2.0f);
+                int sofa = Color.rgb(120, 88, 70), wood = Color.rgb(132, 96, 60);
+                box(sx0, W - 0.85f, 0, sx1, W - 0.05f, 0.42f, sofa);               // seat
+                box(sx0, W - 0.25f, 0.42f, sx1, W - 0.05f, 0.85f, sofa);          // back
+                box(sx0, W - 0.85f, 0.42f, sx0 + 0.16f, W - 0.25f, 0.62f, sofa);  // arms
+                box(sx1 - 0.16f, W - 0.85f, 0.42f, sx1, W - 0.25f, 0.62f, sofa);
+                float tcx = sx0 + 1.0f;
+                box(tcx - 0.5f, W * 0.45f - 0.25f, 0.38f, tcx + 0.5f, W * 0.45f + 0.25f, 0.44f, wood);   // centre table
+                box(tcx - 0.42f, W * 0.45f - 0.18f, 0, tcx + 0.42f, W * 0.45f + 0.18f, 0.38f, Color.rgb(90, 66, 44));
+                box(tcx - 0.8f, 0.05f, 0, tcx + 0.8f, 0.45f, 0.5f, Color.rgb(84, 70, 60));            // TV unit
+                box(tcx - 0.6f, 0.06f, 0.8f, tcx + 0.6f, 0.11f, 1.48f, Color.rgb(22, 26, 32));      // TV
+            }
+            if (fan) {   // ceiling fan, between the boards
+                float fz = H - 0.42f;
+                box(L / 2 - 0.02f, W / 2 - 0.02f, fz, L / 2 + 0.02f, W / 2 + 0.02f, H, Color.rgb(150, 150, 150));
+                box(L / 2 - 0.11f, W / 2 - 0.11f, fz - 0.09f, L / 2 + 0.11f, W / 2 + 0.11f, fz, Color.rgb(190, 180, 160));
+                for (int b = 0; b < 3; b++) {
+                    float a = fanAng + b * 2.0944f;
+                    float ca = (float) Math.cos(a), sa = (float) Math.sin(a);
+                    rbox(L / 2 + ca * 0.42f, W / 2 + sa * 0.42f, 0.32f, 0.055f, fz - 0.05f, fz - 0.035f, a, Color.rgb(205, 195, 175));
+                }
+                fanAng += 0.5f;
+            }
+            for (Map.Entry<String, float[]> e : pos.entrySet()) {
+                float[] v = e.getValue();
+                if (e.getKey().equals("FFFF")) {
+                    if (f.routerMode()) rbox(v[0], v[1], 0.14f, 0.09f, v[2] - 0.03f, v[2] + 0.03f, 0, Color.rgb(225, 228, 232));
+                    else rbox(v[0], v[1], 0.04f, 0.08f, v[2], v[2] + 0.012f, 0, Color.rgb(40, 44, 52));
+                } else {
+                    if (v[2] > 0.2f) box(v[0] - 0.012f, v[1] - 0.012f, 0, v[0] + 0.012f, v[1] + 0.012f, v[2] - 0.03f, Color.rgb(110, 120, 130));
+                    rbox(v[0], v[1], 0.07f, 0.05f, v[2] - 0.03f, v[2] + 0.01f, 0, Color.rgb(40, 110, 200));
+                }
+            }
+            if (pA > 0.02f && pX >= 0) {   // person
+                int a8 = (int) (255 * pA);
+                int col = best >= lim * 2.5f ? Color.argb(a8, 235, 90, 80) : best >= lim ? Color.argb(a8, 240, 150, 80) : Color.argb(a8, 120, 180, 240);
+                int skin = Color.argb(a8, 222, 180, 140);
+                float sw = moving ? (float) Math.sin(walk) * 0.16f : 0;
+                float ca = (float) Math.cos(pAng), sa = (float) Math.sin(pAng), px = -sa, py = ca;
+                rbox(pX + px * 0.09f + ca * sw, pY + py * 0.09f + sa * sw, 0.07f, 0.06f, 0, 0.85f, pAng, Color.argb(a8, 50, 60, 90));
+                rbox(pX - px * 0.09f - ca * sw, pY - py * 0.09f - sa * sw, 0.07f, 0.06f, 0, 0.85f, pAng, Color.argb(a8, 50, 60, 90));
+                rbox(pX, pY, 0.11f, 0.2f, 0.85f, 1.45f, pAng, col);
+                rbox(pX + px * 0.27f - ca * sw, pY + py * 0.27f - sa * sw, 0.05f, 0.05f, 0.9f, 1.42f, pAng, col);
+                rbox(pX - px * 0.27f + ca * sw, pY - py * 0.27f + sa * sw, 0.05f, 0.05f, 0.9f, 1.42f, pAng, col);
+                rbox(pX, pY, 0.1f, 0.1f, 1.48f, 1.7f, pAng, skin);
+            }
+            flush(c);
+
+            // ---- links: direct line + reflections off walls, floor and ceiling (multipath)
+            float[] strongest = null;
+            for (float[] k : act) if (strongest == null || k[4] > strongest[4]) strongest = k;
+            if (refl && strongest != null) {
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(1.2f * dn);
+                p.setPathEffect(new DashPathEffect(new float[]{6 * dn, 5 * dn}, 0));
+                p.setColor(Color.argb(90, 120, 210, 255));
+                float[] A = {strongest[0], strongest[1], strongest[5]}, B = {strongest[2], strongest[3], strongest[6]};
+                float[][] planes = {{0, 0}, {0, L}, {1, 0}, {1, W}, {2, 0}, {2, H}};
+                for (float[] pl : planes) {
+                    int ax = (int) pl[0];
+                    float v = pl[1];
+                    float[] Bm = B.clone();
+                    Bm[ax] = 2 * v - B[ax];
+                    float den = Bm[ax] - A[ax];
+                    if (Math.abs(den) < 1e-4f) continue;
+                    float t = (v - A[ax]) / den;
+                    if (t <= 0 || t >= 1) continue;
+                    float[] R = {A[0] + t * (Bm[0] - A[0]), A[1] + t * (Bm[1] - A[1]), A[2] + t * (Bm[2] - A[2])};
+                    float[] sa = proj(A[0], A[1], A[2]), sr = proj(R[0], R[1], R[2]), sb = proj(B[0], B[1], B[2]);
+                    line(c, sa, sr);
+                    line(c, sr, sb);
+                }
+                p.setPathEffect(null);
+            }
             for (float[] k : act) {
                 float s = k[4];
-                p.setColor(s >= f.r.limit() * 2.5f ? MainActivity.RED : s >= f.r.limit() ? MainActivity.ORANGE : s >= T ? Color.rgb(120, 200, 255) : MainActivity.GREEN);
-                p.setStrokeWidth((s >= T ? 3 + Math.min(5, s / 2) : 2) * dn);
-                line(c, proj(k[0], k[1], k[5]), proj(k[2], k[3], k[6]));
-            }
-            // likely person
-            if (hmax > 0.5f) {
-                float x = (bi + 0.5f) * L / gx, y = (bj + 0.5f) * W / gy;
-                float[] b0 = proj(x, y, 0), b1 = proj(x, y, 1.65f);
+                int col = s >= lim * 2.5f ? MainActivity.RED : s >= lim ? MainActivity.ORANGE : s >= T ? Color.rgb(120, 200, 255) : MainActivity.GREEN;
+                float[] a0 = proj(k[0], k[1], k[5]), b0 = proj(k[2], k[3], k[6]);
                 p.setStyle(Paint.Style.STROKE);
-                p.setStrokeWidth(10 * dn);
-                p.setColor(Color.argb(170, 255, 140, 90));
-                line(c, b0, b1);
-                p.setStyle(Paint.Style.FILL);
-                c.drawCircle(b1[0], b1[1], 9 * dn, p);
+                p.setStrokeWidth((6 + Math.min(10, s)) * dn);
+                p.setColor(Color.argb(60, Color.red(col), Color.green(col), Color.blue(col)));
+                line(c, a0, b0);
+                p.setStrokeWidth(2 * dn);
+                p.setColor(col);
+                line(c, a0, b0);
             }
-            // nodes
+
+            // ---- labels
+            p.setStyle(Paint.Style.FILL);
             p.setTextSize(11 * dn);
             for (Map.Entry<String, float[]> e : pos.entrySet()) {
                 float[] v = e.getValue();
-                float[] s0 = proj(v[0], v[1], 0), s1 = proj(v[0], v[1], v[2]);
-                p.setStyle(Paint.Style.STROKE);
-                p.setStrokeWidth(1 * dn);
-                p.setColor(Color.rgb(90, 110, 130));
-                line(c, s0, s1);
-                p.setStyle(Paint.Style.FILL);
-                p.setColor(e.getKey().equals("FFFF") ? MainActivity.ORANGE : MainActivity.BLUE);
-                c.drawCircle(s1[0], s1[1], 7 * dn, p);
+                float[] s1 = proj(v[0], v[1], v[2] + 0.05f);
+                boolean rt = e.getKey().equals("FFFF");
+                p.setColor(Color.argb(70, rt ? 255 : 80, rt ? 170 : 160, rt ? 60 : 255));
+                c.drawCircle(s1[0], s1[1], 11 * dn, p);
                 p.setColor(MainActivity.TXT);
-                c.drawText(f.nodeName(e.getKey()), s1[0] + 9 * dn, s1[1] - 6 * dn, p);
+                String nm = rt && f.routerMode() ? "📶 Jio router" : f.nodeName(e.getKey());
+                c.drawText(nm, s1[0] + 10 * dn, s1[1] - 8 * dn, p);
             }
+            if (fan) {
+                float[] s = proj(L / 2, W / 2, H - 0.3f);
+                p.setColor(Color.rgb(150, 162, 176));
+                p.setTextSize(9.5f * dn);
+                c.drawText("fan", s[0] + 34 * dn * Math.min(1.5f, zoom), s[1], p);
+            }
+            p.setTextSize(11 * dn);
+            p.setColor(MainActivity.TXT);
+            String st;
+            if (act.isEmpty()) st = "No live links yet - start fast radar";
+            else if (pA > 0.3f && pX >= 0) {
+                st = String.format(Locale.US, "%s at %.1f m along, %.1f m across (%.0f × %.0f ft)",
+                        best >= lim * 2.5f ? "🏃 Strong movement" : best >= lim ? "🚶 Movement" : "· Small movement", pX, pY, pX * 3.281f, pY * 3.281f);
+                if (fan && Math.hypot(pX - L / 2, pY - W / 2) < 0.7f) st += " · near the fan: may be the fan";
+            } else st = "🟢 Room quiet";
+            c.drawText(st, 10 * dn, 18 * dn, p);
             p.setColor(Color.rgb(150, 162, 176));
-            p.setTextSize(10 * dn);
-            c.drawText(String.format(Locale.US, "Room %.1f × %.1f m · drag = turn · pinch = zoom", L, W), 8 * dn, h - 8 * dn, p);
-            if (act.size() < 2) c.drawText("More links = better position (add the phone node or a 3rd board)", 8 * dn, 16 * dn, p);
+            p.setTextSize(9.5f * dn);
+            c.drawText(String.format(Locale.US, "%.1f × %.1f m · drag turn · pinch zoom · double-tap view · furniture assumed", L, W), 10 * dn, h - 9 * dn, p);
+            if (act.size() < 2 && !act.isEmpty()) c.drawText("Tip: 3+ links (router / phone / 3rd board) place the person better", 10 * dn, 32 * dn, p);
+            if (isShown()) postInvalidateDelayed(45);
         }
     }
 }
