@@ -1298,14 +1298,21 @@ public class MainActivity extends Activity {
         boolean permOk = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
                 || checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
         String gps = !permOk ? "❌ Location permission off - tap Allow below"
-                : geo.fix ? (geo.acc <= 20 ? "🟢" : "🟠") + " Phone GPS ±" + Math.round(geo.acc) + " m"
-                : "⚪ Phone GPS: searching… (go outside, wait ~30 s)";
+                : geo.fix ? (geo.acc <= 20 ? "🟢" : "🟠") + " Phone location ±" + Math.round(geo.acc) + " m (" + geo.source + ")"
+                : "⚪ Phone location: searching… (turn on Location, go outside, wait ~30 s)"
+                + (geoOn ? "\nSources: " + (geo.providers.isEmpty() ? "none available" : geo.providers) : "\nLocation not started");
         String comp = geo.hasCompass ? " · 🧭 compass " + Math.round(geo.heading) + "° " + Geo.compass(geo.heading) : " · no compass";
         String src = s == null ? "Not connected to a board"
                 : "Board " + s.optString("id") + ": " + (s.optInt("lfix") == 1 ? "📌 saved spot"
                 : s.has("la") ? "📱 from your phone GPS" : "no location yet");
         LinearLayout st = card("📍 " + src, s != null && s.has("la") ? GREEN : ORANGE, gps + comp, null);
+        boolean precise = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
         if (!permOk) st.addView(row(pill("Allow location", BLUE, Color.WHITE, v -> askPermissions())));
+        else if (!precise) {
+            st.addView(text("⚠ Only approximate location allowed - distances will be rough. Allow \"Precise\" for this app.", 12, false, ORANGE));
+            st.addView(row(pill("Allow precise location", BLUE, Color.WHITE, v -> askPermissions())));
+        }
+        if (permOk && !geoOn) startGeo();
         mapList.addView(st);
 
         // --- the map

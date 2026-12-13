@@ -30,6 +30,8 @@ import java.util.List;
 public class Geo implements LocationListener, SensorEventListener {
     public double lat, lon;
     public float acc = 999;
+    public long fixAt;
+    public String source = "";
     public boolean fix;
     public float heading;          // degrees from north the phone's top points to
     public boolean hasCompass;
@@ -39,18 +41,32 @@ public class Geo implements LocationListener, SensorEventListener {
     private SensorManager sm;
     private final float[] rot = new float[9], ori = new float[3];
 
+    public String providers = "";
+
     @SuppressLint("MissingPermission")
     public void start(Context c) {
-        try {
-            lm = (LocationManager) c.getSystemService(Context.LOCATION_SERVICE);
-            if (lm != null) {
-                for (String pr : new String[]{LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER}) {
-                    if (lm.isProviderEnabled(pr)) lm.requestLocationUpdates(pr, 2000, 0, this, Looper.getMainLooper());
+        lm = (LocationManager) c.getSystemService(Context.LOCATION_SERVICE);
+        StringBuilder used = new StringBuilder();
+        if (lm != null) {
+            // fused (Android 12+, same source Google Maps uses), GPS, network (Wi-Fi/cell) and passive
+            // (reuses fixes other apps like Google Maps already got). Each one separately: if one is refused
+            // (e.g. only "approximate" location allowed), the others still work.
+            List<String> list = new ArrayList<>();
+            if (android.os.Build.VERSION.SDK_INT >= 31) list.add("fused");
+            list.add(LocationManager.GPS_PROVIDER);
+            list.add(LocationManager.NETWORK_PROVIDER);
+            list.add(LocationManager.PASSIVE_PROVIDER);
+            for (String pr : list) {
+                try {
+                    if (!lm.getAllProviders().contains(pr)) continue;
+                    lm.requestLocationUpdates(pr, 2000, 0, this, Looper.getMainLooper());
+                    used.append(used.length() > 0 ? ", " : "").append(pr);
                     Location l = lm.getLastKnownLocation(pr);
-                    if (l != null && !fix) onLocationChanged(l);
-                }
+                    if (l != null && (!fix || l.getAccuracy() < acc)) onLocationChanged(l);
+                } catch (Exception ignored) { }
             }
-        } catch (Exception ignored) { }
+        }
+        providers = used.toString();
         sm = (SensorManager) c.getSystemService(Context.SENSOR_SERVICE);
         if (sm != null) {
             Sensor s = sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
@@ -65,8 +81,10 @@ public class Geo implements LocationListener, SensorEventListener {
 
     @Override public void onLocationChanged(Location l) {
         // keep GPS over a rougher network fix
-        if (fix && l.getAccuracy() > acc * 3 && LocationManager.NETWORK_PROVIDER.equals(l.getProvider())) return;
-        lat = l.getLatitude(); lon = l.getLongitude(); acc = l.getAccuracy(); fix = true;
+        long now = System.currentTimeMillis();
+        if (fix && l.getAccuracy() > acc * 3 && now - fixAt < 15000) return;   // keep a good recent fix
+        lat = l.getLatitude(); lon = l.getLongitude(); acc = l.getAccuracy(); fix = true; fixAt = now;
+        source = l.getProvider();
         if (onChange != null) onChange.run();
     }
     @Override public void onStatusChanged(String p, int s, Bundle b) { }
