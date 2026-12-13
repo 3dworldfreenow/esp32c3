@@ -249,6 +249,36 @@ class FastRadar {
         return l == null ? key : nodeName(l.tx) + "→" + nodeName(l.rx);
     }
 
+    EditText scanTarget, scanPw;
+
+    /** scan result from the board: let the user pick a network (only 2.4 GHz ones appear - all the board can use) */
+    boolean onScan(JSONObject o) {
+        if (scanTarget == null) return false;
+        final EditText target = scanTarget, pw = scanPw;
+        scanTarget = null;
+        org.json.JSONArray l = o.optJSONArray("list");
+        List<String> names = new ArrayList<>(), labels = new ArrayList<>();
+        if (l != null) for (int i = 0; i < l.length(); i++) {
+            JSONObject n = l.optJSONObject(i);
+            if (n == null) continue;
+            String s = n.optString("s");
+            if (s.isEmpty() || s.startsWith("C3-") || names.contains(s)) continue;   // hidden networks and our own boards
+            int rs = n.optInt("r");
+            names.add(s);
+            labels.add((n.optInt("o") == 1 ? "🔓 " : "🔒 ") + s + "   " + (rs >= -60 ? "▂▄▆█" : rs >= -70 ? "▂▄▆" : rs >= -80 ? "▂▄" : "▂")
+                    + " " + rs + " dBm · ch " + n.optInt("c"));
+        }
+        if (names.isEmpty()) { a.toast(o.has("err") ? "Scan: " + o.optString("err") : "No Wi-Fi found by the board"); return true; }
+        new android.app.AlertDialog.Builder(a).setTitle("Wi-Fi seen by the board (2.4 GHz)")
+                .setItems(labels.toArray(new String[0]), (x, i) -> {
+                    target.setText(names.get(i));
+                    if (pw != null) pw.requestFocus();
+                    a.toast("Now type the password of \"" + names.get(i) + "\"");
+                })
+                .setNegativeButton("Cancel", null).show();
+        return true;
+    }
+
     boolean routerMode() { return a.prefs.getInt("frNet", 0) == 1; }
     String netSsid() { return a.prefs.getString(routerMode() ? "rtSsid" : "hsSsid", ""); }
     String netPass() { return a.prefs.getString(routerMode() ? "rtPass" : "hsPass", ""); }
@@ -297,6 +327,13 @@ class FastRadar {
         };
         fill.run();
         rg.setOnCheckedChangeListener((g, id) -> { mode[0] = id - 2000; fill.run(); });
+        box.addView(a.row(a.pill("🔍 Search Wi-Fi (the board scans)", MainActivity.BLUE, Color.WHITE, v -> {
+            if (!a.connected()) { a.toast("Connect to a board first"); return; }
+            scanTarget = es;
+            scanPw = ep;
+            a.send("SCAN");
+            a.toast("Board is scanning… (~3 s)");
+        })));
         box.addView(es);
         box.addView(ep);
         box.addView(a.text("Router mode: connect THIS phone to the same Wi-Fi before Start. The boards use only 2.4 GHz - "

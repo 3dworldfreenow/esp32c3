@@ -175,7 +175,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.22"
+#define FW_VERSION "3.23"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -320,6 +320,7 @@ struct Peer {
   uint32_t enSeen = 0;     // heard over ESP-NOW (not Wi-Fi/UDP)
   float lat = 0, lon = 0;  // where that board is (from its phone GPS or saved), 0 = unknown
   String pname;            // its place name (fixed boards)
+  String fw;               // its firmware version
   uint32_t lkSeen[5] = {0};   // per-link probes: 1 BT LR, 2 ESP-NOW, 3 ESP-NOW LR, 4 Wi-Fi
   int lkRssi[5] = {0};
   int btRssi = 0;
@@ -586,7 +587,8 @@ String peersJson() {
          ",\"bt\":" + String(btNeighbor(p) ? p.btRssi : 0) +
          ",\"lk\":[" + lkJson(p) + "]" +
          ((p.lat != 0 || p.lon != 0) ? ",\"la\":" + String(p.lat, 5) + ",\"lo\":" + String(p.lon, 5) : String("")) +
-         (p.pname.length() ? ",\"pn\":" + q(p.pname) : String("")) + "}";
+         (p.pname.length() ? ",\"pn\":" + q(p.pname) : String("")) +
+         (p.fw.length() ? ",\"fw\":" + q(p.fw) : String("")) + "}";
   }
   return j + "]";
 }
@@ -1011,11 +1013,12 @@ void processRaw(const uint8_t *data, int len, const char *via, int rssi, IPAddre
   if (isWifi && nearTarget == f.src && WiFi.isConnected()) rssi = WiFi.RSSI();
 
   if (f.type == 'H') {                       // hello: nick|ssid (one hop, not relayed)
-    String b[5];
-    int nb = splitBar(f.body, b, 5);
+    String b[6];
+    int nb = splitBar(f.body, b, 6);
     if (nb >= 2) { p->nick = b[0]; p->ssid = b[1]; }
     if (nb >= 4) { p->lat = b[2].length() ? b[2].toFloat() : 0; p->lon = b[3].length() ? b[3].toFloat() : 0; }
-    if (nb == 5) p->pname = b[4];
+    if (nb >= 5) p->pname = b[4];
+    if (nb >= 6) p->fw = b[5];
     return;
   }
   if (f.type == 'Q') {                       // link test: code|kind|seq|their_rssi  (kind b beacon, p ping, o pong)
@@ -1050,11 +1053,12 @@ void processRaw(const uint8_t *data, int len, const char *via, int rssi, IPAddre
 
   if (forMe) {
     if (f.type == 'P') {                     // presence: nick|users
-      String b[5];
-      int nb = splitBar(f.body, b, 5);
+      String b[6];
+      int nb = splitBar(f.body, b, 6);
       if (nb >= 2) { p->nick = b[0]; p->users = b[1].toInt(); }
       if (nb >= 4) { p->lat = b[2].length() ? b[2].toFloat() : 0; p->lon = b[3].length() ? b[3].toFloat() : 0; }
-      if (nb == 5) p->pname = b[4];
+      if (nb >= 5) p->pname = b[4];
+      if (nb >= 6) p->fw = b[5];
     } else if (f.type == 'M') {              // chat: user|text
       String b[2];
       if (splitBar(f.body, b, 2) == 2) {
@@ -1590,7 +1594,7 @@ void radarTask() {
 // ======================================================================
 //  Link upkeep: hello, presence, near/far, link events
 // ======================================================================
-String locStr() { return ((myLat != 0 || myLon != 0) ? String(myLat, 5) + "|" + String(myLon, 5) : String("|")) + "|" + placeName; }
+String locStr() { return ((myLat != 0 || myLon != 0) ? String(myLat, 5) + "|" + String(myLon, 5) : String("|")) + "|" + placeName + "|" FW_VERSION; }
 
 // send one link-test frame over one link; returns the link it really used ("off" if that link is down)
 String sendProbe(int lk, uint16_t dst, char kind) {
@@ -1762,7 +1766,8 @@ String wifiScanJson() {
   String j = "{\"t\":\"scan\",\"list\":[";
   for (int i = 0; i < n && i < 20; i++) {
     if (i) j += ",";
-    j += "{\"s\":" + q(WiFi.SSID(i)) + ",\"r\":" + String(WiFi.RSSI(i)) + ",\"c\":" + String(WiFi.channel(i)) + "}";
+    j += "{\"s\":" + q(WiFi.SSID(i)) + ",\"r\":" + String(WiFi.RSSI(i)) + ",\"c\":" + String(WiFi.channel(i)) +
+         ",\"o\":" + String(WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? 1 : 0) + "}";
   }
   WiFi.scanDelete();
   return j + "]}\n";

@@ -2412,7 +2412,10 @@ public class MainActivity extends Activity {
                 case "st": showStatus(o); radar.updateBoards(o); break;
                 case "radar": radar.onData(o); break;
                 case "rstate": radar.onState(o); break;
-                case "scan": showScan(o); break;
+                case "scan":
+                    if (radar.fast != null && radar.fast.onScan(o)) break;
+                    showScan(o);
+                    break;
                 case "err":
                     log("Board error: " + o.optString("msg"));
                     toast(o.optString("msg"));
