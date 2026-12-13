@@ -1179,6 +1179,7 @@ public class MainActivity extends Activity {
             if (!via.equals("lost") && p.optInt("rssi") != 0) d.append(" ").append(p.optInt("rssi")).append(" dBm");
             d.append(" · ").append(p.optInt("h")).append(p.optInt("h") == 1 ? " hop" : " hops")
                     .append(" · ").append(p.optInt("u")).append(" phones · seen ").append(p.optInt("age")).append(" s ago");
+            if (p.has("pn")) d.append("\n📌 ").append(p.optString("pn"));
             if (p.has("la") && s.has("la")) {
                 double dm = Geo.dist(s.optDouble("la"), s.optDouble("lo"), p.optDouble("la"), p.optDouble("lo"));
                 double br = Geo.bearing(s.optDouble("la"), s.optDouble("lo"), p.optDouble("la"), p.optDouble("lo"));
@@ -1303,7 +1304,7 @@ public class MainActivity extends Activity {
                 + (geoOn ? "\nSources: " + (geo.providers.isEmpty() ? "none available" : geo.providers) : "\nLocation not started");
         String comp = geo.hasCompass ? " · 🧭 compass " + Math.round(geo.heading) + "° " + Geo.compass(geo.heading) : " · no compass";
         String src = s == null ? "Not connected to a board"
-                : "Board " + s.optString("id") + ": " + (s.optInt("lfix") == 1 ? "📌 saved spot"
+                : "Board " + s.optString("id") + ": " + (s.optInt("lfix") == 1 || s.has("pn") ? "📌 " + (s.has("pn") ? s.optString("pn") : "saved spot")
                 : s.has("la") ? "📱 from your phone GPS" : "no location yet");
         LinearLayout st = card("📍 " + src, s != null && s.has("la") ? GREEN : ORANGE, gps + comp, null);
         boolean precise = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
@@ -1332,7 +1333,8 @@ public class MainActivity extends Activity {
                 if (p == null) continue;
                 boards.add(p);
                 if (p.has("la") && !"lost".equals(p.optString("via")))
-                    mapView.pts.add(new Geo.Pt(p.optString("id"), p.optDouble("la"), p.optDouble("lo"), bestRssi(p)));
+                    mapView.pts.add(new Geo.Pt(p.optString("id") + (p.optString("pn").isEmpty() ? "" : " " + p.optString("pn")),
+                            p.optDouble("la"), p.optDouble("lo"), bestRssi(p)));
             }
         }
         if (mapView.getParent() != null) ((ViewGroup) mapView.getParent()).removeView(mapView);
@@ -1362,32 +1364,56 @@ public class MainActivity extends Activity {
                 b.append("📏 ").append(Geo.fmtDist(dm)).append("   🧭 ").append(Math.round(br)).append("° ").append(Geo.compass(br));
             } else b.append(p.has("la") ? "📏 waiting for this board's location" : "📏 no location from " + id + " yet");
             b.append("\n📶 ").append(lost ? "lost" : link).append(" · seen ").append(p.optInt("age")).append(" s ago");
-            LinearLayout c = card("● " + boardLabel(id, p.optString("nick")), lost ? RED : Geo.rssiColor(r), b.toString(), null);
+            String pn = p.optString("pn");
+            LinearLayout c = card("● " + boardLabel(id, p.optString("nick")) + (pn.isEmpty() ? "" : "  📌 " + pn),
+                    lost ? RED : Geo.rssiColor(r), b.toString(), null);
             c.addView(row(
                     pill("🎯 Aim", ORANGE, Color.WHITE, v -> openAim(id)),
                     pill("📶 Ping", CARD2, TXT, v -> quickPing(id, p)),
                     pill("🗺 Route", CARD2, TXT, v -> openMaps(id))));
+            c.addView(row(pill(pn.isEmpty() ? "📌 Save place" : "📌 Edit place", CARD2, TXT, v -> placeDialog(id))));
             String res = lastPingText(id);
             if (res != null) c.addView(text("Last ping: " + res, 12, false, DIM));
             mapList.addView(c);
         }
 
-        // --- location controls
-        TextView h2 = text("This board's location", 15, true, ACC);
+        // --- places (fixed boards: location + name, kept on the board and in the app)
+        TextView h2 = text("📌 Places of fixed boards", 15, true, ACC);
         h2.setPadding(dp(4), dp(14), 0, dp(4));
         mapList.addView(h2);
-        LinearLayout lc = vbox();
-        lc.addView(text("Boards have no GPS. Your phone tells its board where it is, and boards share it (encrypted). "
-                + "For a board that stays in one place (roof), stand next to it and save its spot - then it keeps it without a phone.", 12, false, DIM));
-        lc.addView(check("Share my phone's location with my board", "shareloc", true));
-        lc.addView(row(
-                pill("📌 Save this spot", BLUE, Color.WHITE, v -> {
-                    if (!geo.fix) { toast("No GPS fix yet - go outside and wait a moment"); return; }
-                    confirm(String.format(java.util.Locale.US, "Save %.5f, %.5f (±%d m) as this board's fixed spot?", geo.lat, geo.lon, Math.round(geo.acc)),
-                            () -> send(String.format(java.util.Locale.US, "SET loc %.5f,%.5f", geo.lat, geo.lon)));
-                }),
-                pill("Clear spot", CARD2, TXT, v -> confirm("Clear this board's saved spot? It will use the phone's GPS again.", () -> send("SET loc 0,0")))));
-        mapList.addView(lc);
+        mapList.addView(text("For a board that stays in one place (roof, farm), stand next to it and save its place with a name. "
+                + "It is stored on the board, so every phone that connects gets it, and kept in this app (survives app updates and "
+                + "is put back on the board after re-flashing).", 12, false, DIM));
+        if (s != null) {
+            String me = s.optString("id");
+            JSONObject pl = places().optJSONObject(me);
+            mapList.addView(card("This board " + boardLabel(me, s.optString("nick")), pl != null ? GREEN : DIM,
+                    pl != null ? "📌 " + pl.optString("n") + String.format(java.util.Locale.US, " · %.5f, %.5f", pl.optDouble("la"), pl.optDouble("lo"))
+                            : "No saved place - it uses your phone's GPS while connected", null));
+            ((LinearLayout) mapList.getChildAt(mapList.getChildCount() - 1)).addView(row(
+                    pill("📌 Save place", BLUE, Color.WHITE, v -> placeDialog(me))),
+                    -1);
+        }
+        {
+            JSONObject all = places();
+            java.util.Iterator<String> it = all.keys();
+            List<String> others = new ArrayList<>();
+            while (it.hasNext()) { String k = it.next(); if (s == null || !k.equals(s.optString("id"))) others.add(k); }
+            if (!others.isEmpty()) {
+                StringBuilder ob = new StringBuilder();
+                for (String k : others) {
+                    JSONObject pl = all.optJSONObject(k);
+                    if (pl != null) ob.append("📌 ").append(k).append(" · ").append(pl.optString("n"))
+                            .append(String.format(java.util.Locale.US, " · %.5f, %.5f", pl.optDouble("la"), pl.optDouble("lo"))).append("\n");
+                }
+                TextView tv = text("Saved in this app:\n" + ob.toString().trim(), 12, false, TXT);
+                mapList.addView(tv);
+            }
+            mapList.addView(row(
+                    pill("Export places", CARD2, TXT, v -> exportPlaces()),
+                    pill("Import places", CARD2, TXT, v -> importPlaces())));
+        }
+        mapList.addView(check("Share my phone's location with my board (moving boards)", "shareloc", true));
 
         // --- range log preview
         TextView h3 = text("Range test log", 15, true, ACC);
@@ -1402,6 +1428,168 @@ public class MainActivity extends Activity {
         lt.setTypeface(Typeface.MONOSPACE);
         mapList.addView(lt);
         mapList.addView(row(pill("📋 Full log / share CSV", CARD2, TXT, v -> showRangeLog())));
+    }
+
+    // ================= places (fixed boards) =================
+    JSONObject placesCache;
+    final Map<String, Long> placePushed = new HashMap<>();
+
+    JSONObject places() {
+        if (placesCache == null) {
+            try { placesCache = new JSONObject(prefs.getString("places", "{}")); } catch (Exception e) { placesCache = new JSONObject(); }
+        }
+        return placesCache;
+    }
+
+    void savePlaces() { prefs.edit().putString("places", places().toString()).apply(); }
+
+    void putPlace(String id, double la, double lo, String name) {
+        try {
+            JSONObject pl = new JSONObject();
+            pl.put("la", la); pl.put("lo", lo); pl.put("n", name);
+            places().put(id, pl);
+        } catch (Exception ignored) { }
+        savePlaces();
+    }
+
+    /** write the place to the board itself (this board directly, others by remote command) */
+    void pushPlace(String id, double la, double lo, String name) {
+        String a = String.format(java.util.Locale.US, "SET loc %.5f,%.5f", la, lo), b = "SET pname " + (name.isEmpty() ? "-" : name);
+        if (id.equals(myBoard)) { send(a); send(b); }
+        else { remote(id, a); ui.postDelayed(() -> remote(id, b), 1500); }
+        placePushed.put(id, System.currentTimeMillis());
+    }
+
+    /**
+     * Places sync: a board that has a place is the truth - copy it into the app (so other phones'
+     * places arrive here too). A board that lost it (re-flashed) gets it back from the app.
+     * Boards without a place but known in the app are shown with the app's copy.
+     */
+    void syncPlaces(JSONObject st) {
+        if (st.has("id")) myBoard = st.optString("id");
+        try {
+            List<JSONObject> all = new ArrayList<>();
+            all.add(st);
+            JSONArray pa = st.optJSONArray("peers");
+            if (pa != null) for (int i = 0; i < pa.length(); i++) if (pa.optJSONObject(i) != null) all.add(pa.optJSONObject(i));
+            boolean changed = false;
+            for (JSONObject b : all) {
+                String id = b.optString("id");
+                if (id.isEmpty()) continue;
+                boolean self = b == st;
+                JSONObject pl = places().optJSONObject(id);
+                boolean boardHas = b.has("pn") && b.has("la");
+                if (boardHas) {
+                    double la = b.optDouble("la"), lo = b.optDouble("lo");
+                    String n = b.optString("pn");
+                    if (pl == null || Math.abs(pl.optDouble("la") - la) > 1e-5 || Math.abs(pl.optDouble("lo") - lo) > 1e-5 || !n.equals(pl.optString("n"))) {
+                        JSONObject np = new JSONObject();
+                        np.put("la", la); np.put("lo", lo); np.put("n", n);
+                        places().put(id, np);
+                        changed = true;
+                    }
+                } else if (pl != null) {
+                    // show the app's copy, and put it back on the board (at most every 5 min)
+                    b.put("la", pl.optDouble("la"));
+                    b.put("lo", pl.optDouble("lo"));
+                    b.put("pn", pl.optString("n"));
+                    if (self) b.put("lfix", 1);
+                    Long last = placePushed.get(id);
+                    boolean live = self || !"lost".equals(b.optString("via"));
+                    if (connected() && live && (last == null || System.currentTimeMillis() - last > 300_000)) {
+                        log("📌 Restoring place \"" + pl.optString("n") + "\" to board " + id);
+                        pushPlace(id, pl.optDouble("la"), pl.optDouble("lo"), pl.optString("n"));
+                    }
+                }
+            }
+            if (changed) savePlaces();
+        } catch (Exception ignored) { }
+    }
+
+    void placeDialog(String id) {
+        JSONObject pl = places().optJSONObject(id);
+        JSONObject b = id.equals(myBoard) ? lastStatus : peerById(id);
+        LinearLayout box = vbox();
+        box.setPadding(dp(20), dp(8), dp(20), dp(8));
+        box.addView(text("Name of this place", 13, false, DIM));
+        EditText en = edit(pl != null ? pl.optString("n") : (b != null && b.has("pn") ? b.optString("pn") : ""), android.text.InputType.TYPE_CLASS_TEXT);
+        en.setHint("e.g. Roof, Farm pump, Shop");
+        box.addView(en);
+        String gps = geo.fix ? String.format(java.util.Locale.US, "📱 My phone's GPS now (±%d m) - stand next to the board", Math.round(geo.acc))
+                : "📱 My phone's GPS - no fix yet (go outside)";
+        String[] opts = b != null && b.has("la")
+                ? new String[]{gps, String.format(java.util.Locale.US, "📡 Keep the board's current location (%.5f, %.5f)", b.optDouble("la"), b.optDouble("lo"))}
+                : new String[]{gps};
+        final int[] choice = {0};
+        android.widget.RadioGroup rg = new android.widget.RadioGroup(this);
+        for (int i = 0; i < opts.length; i++) {
+            android.widget.RadioButton rb = new android.widget.RadioButton(this);
+            rb.setText(opts[i]);
+            rb.setTextColor(TXT);
+            rb.setId(1000 + i);
+            rg.addView(rb);
+        }
+        rg.check(1000);
+        rg.setOnCheckedChangeListener((g, cid) -> choice[0] = cid - 1000);
+        box.addView(rg);
+        box.addView(text("Saved on the board (shared with all phones) and in this app.", 12, false, DIM));
+        AlertDialog.Builder db = new AlertDialog.Builder(this).setTitle("📌 Place for board " + id).setView(box)
+                .setPositiveButton("Save", (x, y) -> {
+                    String name = en.getText().toString().replace("|", "/").trim();
+                    if (name.length() > 20) name = name.substring(0, 20);
+                    double la, lo;
+                    if (choice[0] == 0) {
+                        if (!geo.fix) { toast("No GPS fix yet - go outside and wait a moment"); return; }
+                        la = geo.lat; lo = geo.lon;
+                    } else { la = b.optDouble("la"); lo = b.optDouble("lo"); }
+                    if (name.isEmpty()) name = "Place " + id;
+                    putPlace(id, la, lo, name);
+                    if (connected()) pushPlace(id, la, lo, name);
+                    else toast("Saved in the app - it goes to the board when you connect");
+                    renderMap();
+                })
+                .setNegativeButton("Cancel", null);
+        if (pl != null || (b != null && b.has("pn")))
+            db.setNeutralButton("Remove place", (x, y) -> confirm("Remove the saved place of board " + id + "?", () -> {
+                places().remove(id);
+                savePlaces();
+                if (connected()) {
+                    if (id.equals(myBoard)) { send("SET loc 0,0"); send("SET pname -"); }
+                    else { remote(id, "SET loc 0,0"); ui.postDelayed(() -> remote(id, "SET pname -"), 1500); }
+                }
+                renderMap();
+            }));
+        db.show();
+    }
+
+    void exportPlaces() {
+        Intent i = new Intent(Intent.ACTION_SEND);
+        i.setType("text/plain");
+        i.putExtra(Intent.EXTRA_SUBJECT, "C3 board places");
+        i.putExtra(Intent.EXTRA_TEXT, "C3PLACES " + places().toString());
+        startActivity(Intent.createChooser(i, "Export places"));
+    }
+
+    void importPlaces() {
+        EditText e = edit("", android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        e.setHint("Paste the exported text here");
+        e.setSingleLine(false);
+        e.setMinLines(3);
+        new AlertDialog.Builder(this).setTitle("Import places").setView(e)
+                .setPositiveButton("Import", (x, y) -> {
+                    try {
+                        String s = e.getText().toString().trim();
+                        s = s.substring(s.indexOf('{'));
+                        JSONObject in = new JSONObject(s);
+                        java.util.Iterator<String> it = in.keys();
+                        int n = 0;
+                        while (it.hasNext()) { String k = it.next(); places().put(k, in.getJSONObject(k)); n++; }
+                        savePlaces();
+                        toast("Imported " + n + " places");
+                        renderMap();
+                    } catch (Exception ex) { toast("Could not read that text"); }
+                })
+                .setNegativeButton("Cancel", null).show();
     }
 
     // best working link of a board, for the map page
@@ -2319,6 +2507,7 @@ public class MainActivity extends Activity {
     }
 
     void showStatus(JSONObject o) {
+        syncPlaces(o);
         lastStatus = o;
         myBoard = o.optString("id");
         myNick = o.optString("nick");

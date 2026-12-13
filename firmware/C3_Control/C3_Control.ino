@@ -171,7 +171,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.17"
+#define FW_VERSION "3.18"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -197,6 +197,7 @@ bool wifiStarted = false, espNowStarted = false;
 // Board location: from the connected phone's GPS (LOC) or saved once for a fixed board (SET loc)
 float myLat = 0, myLon = 0;
 bool locFixed = false;
+String placeName;   // name of a fixed board's place ("Roof", "Farm pump"), shared with every board and phone
 // Aim mode: fast beacons so a Yagi can be pointed by watching the signal
 uint16_t aimWatch = 0;
 uint32_t aimWatchUntil = 0, aimFastUntil = 0;
@@ -250,6 +251,7 @@ struct Peer {
   uint32_t btSeen = 0;     // heard over Bluetooth Long Range
   uint32_t enSeen = 0;     // heard over ESP-NOW (not Wi-Fi/UDP)
   float lat = 0, lon = 0;  // where that board is (from its phone GPS or saved), 0 = unknown
+  String pname;            // its place name (fixed boards)
   uint32_t lkSeen[5] = {0};   // per-link probes: 1 BT LR, 2 ESP-NOW, 3 ESP-NOW LR, 4 Wi-Fi
   int lkRssi[5] = {0};
   int btRssi = 0;
@@ -381,6 +383,7 @@ void loadSettings() {
   cfg.far    = prefs.getBool("far", false);
   myLat = prefs.getFloat("lat", 0); myLon = prefs.getFloat("lon", 0);
   locFixed = myLat != 0 || myLon != 0;
+  placeName = prefs.getString("pname", "");
   if (cfg.far) { cfg.wifiOn = false; cfg.link = 1; }   // runtime only: turning Far mode off brings the saved values back
   if (!cfg.ssid.length()) cfg.ssid = "C3-" + hexId(cfg.id);
   if (!cfg.name.length()) cfg.name = "C3-" + hexId(cfg.id);
@@ -514,7 +517,8 @@ String peersJson() {
          ",\"en\":" + String(p.enSeen && millis() - p.enSeen < NEIGH_TIMEOUT ? p.rssi : 0) +
          ",\"bt\":" + String(btNeighbor(p) ? p.btRssi : 0) +
          ",\"lk\":[" + lkJson(p) + "]" +
-         ((p.lat != 0 || p.lon != 0) ? ",\"la\":" + String(p.lat, 5) + ",\"lo\":" + String(p.lon, 5) : String("")) + "}";
+         ((p.lat != 0 || p.lon != 0) ? ",\"la\":" + String(p.lat, 5) + ",\"lo\":" + String(p.lon, 5) : String("")) +
+         (p.pname.length() ? ",\"pn\":" + q(p.pname) : String("")) + "}";
   }
   return j + "]";
 }
@@ -728,6 +732,7 @@ String statusJson(int u) {
   j += ",\"id\":" + q(hexId(cfg.id)) + ",\"nick\":" + q(cfg.nick);
   if (myLat != 0 || myLon != 0) j += ",\"la\":" + String(myLat, 5) + ",\"lo\":" + String(myLon, 5);
   j += ",\"lfix\":" + String(locFixed ? 1 : 0);
+  if (placeName.length()) j += ",\"pn\":" + q(placeName);
   j += ",\"me\":" + q(u >= 0 ? users[u].name : String(""));
   j += ",\"wifi\":" + String(cfg.wifiOn ? 1 : 0);
   j += ",\"ssid\":" + q(cfg.ssid) + ",\"ip\":" + q(apIP().toString());
@@ -844,6 +849,10 @@ String applySetting(const String &key, const String &val) {
     prefs.putFloat("lat", la); prefs.putFloat("lon", lo);
     myLat = la; myLon = lo; locFixed = la != 0 || lo != 0;
   }
+  else if (key == "pname") {   // place name for a fixed board, "-" clears it
+    placeName = val == "-" ? String("") : clean(val, 20);
+    prefs.putString("pname", placeName);
+  }
   else if (key == "far") {
     bool v = val.toInt() != 0;
     prefs.putBool("far", v);
@@ -934,10 +943,11 @@ void processRaw(const uint8_t *data, int len, const char *via, int rssi, IPAddre
   if (isWifi && nearTarget == f.src && WiFi.isConnected()) rssi = WiFi.RSSI();
 
   if (f.type == 'H') {                       // hello: nick|ssid (one hop, not relayed)
-    String b[4];
-    int nb = splitBar(f.body, b, 4);
+    String b[5];
+    int nb = splitBar(f.body, b, 5);
     if (nb >= 2) { p->nick = b[0]; p->ssid = b[1]; }
-    if (nb == 4 && b[2].length()) { p->lat = b[2].toFloat(); p->lon = b[3].toFloat(); }
+    if (nb >= 4) { p->lat = b[2].length() ? b[2].toFloat() : 0; p->lon = b[3].length() ? b[3].toFloat() : 0; }
+    if (nb == 5) p->pname = b[4];
     return;
   }
   if (f.type == 'Q') {                       // link test: code|kind|seq|their_rssi  (kind b beacon, p ping, o pong)
@@ -972,10 +982,11 @@ void processRaw(const uint8_t *data, int len, const char *via, int rssi, IPAddre
 
   if (forMe) {
     if (f.type == 'P') {                     // presence: nick|users
-      String b[4];
-      int nb = splitBar(f.body, b, 4);
+      String b[5];
+      int nb = splitBar(f.body, b, 5);
       if (nb >= 2) { p->nick = b[0]; p->users = b[1].toInt(); }
-      if (nb == 4 && b[2].length()) { p->lat = b[2].toFloat(); p->lon = b[3].toFloat(); }
+      if (nb >= 4) { p->lat = b[2].length() ? b[2].toFloat() : 0; p->lon = b[3].length() ? b[3].toFloat() : 0; }
+      if (nb == 5) p->pname = b[4];
     } else if (f.type == 'M') {              // chat: user|text
       String b[2];
       if (splitBar(f.body, b, 2) == 2) {
@@ -1260,7 +1271,7 @@ void radarTask() {
 // ======================================================================
 //  Link upkeep: hello, presence, near/far, link events
 // ======================================================================
-String locStr() { return (myLat != 0 || myLon != 0) ? String(myLat, 5) + "|" + String(myLon, 5) : String("|"); }
+String locStr() { return ((myLat != 0 || myLon != 0) ? String(myLat, 5) + "|" + String(myLon, 5) : String("|")) + "|" + placeName; }
 
 // send one link-test frame over one link; returns the link it really used ("off" if that link is down)
 String sendProbe(int lk, uint16_t dst, char kind) {
