@@ -57,8 +57,11 @@ class FwUpdate {
         LinearLayout g = a.group(s, "⬆  Firmware update (over the air)");
         g.addView(a.text("No USB needed: the app downloads the newest firmware, then sends it to your board over Wi-Fi. "
                 + "The board checks it and keeps its old firmware if anything goes wrong.", 12, false, MainActivity.DIM));
+        g.addView(a.row(a.pill("⬆ Update ALL boards (one tap)", MainActivity.GREEN, Color.BLACK, v -> updateAll())));
         tInfo = a.text("", 13, false, MainActivity.TXT);
+        tInfo.setTypeface(android.graphics.Typeface.MONOSPACE);
         g.addView(tInfo);
+        g.addView(a.text("Or step by step:", 12, true, MainActivity.DIM));
         g.addView(a.row(
                 a.pill("1 · Download latest", MainActivity.CARD2, MainActivity.TXT, v -> download()),
                 a.pill("2 · Install on board", MainActivity.BLUE, Color.WHITE, v -> install())));
@@ -71,15 +74,83 @@ class FwUpdate {
         g.addView(a.text("Step 2 needs the Wi-Fi link: join the board's hotspot C3-xxxx (password 12345678) and wait for \"Wi-Fi\" in the top bar. "
                 + "One-time: boards flashed before version 3.19 need one last USB flash (new memory layout) - after that, updates are over the air.", 11, false, MainActivity.DIM));
         showInfo();
+        checkOnline();
+    }
+
+    boolean pendingSpread, autoFlow;
+
+    String newest() { return !dlVersion().isEmpty() ? dlVersion() : latest; }
+
+    static boolean older(String have, String want) {
+        try {
+            String[] h = have.split("\\."), x = want.split("\\.");
+            for (int i = 0; i < Math.max(h.length, x.length); i++) {
+                int hv = i < h.length ? Integer.parseInt(h[i]) : 0, xv = i < x.length ? Integer.parseInt(x[i]) : 0;
+                if (hv != xv) return hv < xv;
+            }
+        } catch (Exception ignored) { }
+        return false;
+    }
+
+    void checkOnline() {
+        a.io.execute(() -> {   // newest version online (tiny file)
+            try { latest = new String(get(BASE + "fw-version.txt"), "UTF-8").trim().split("\\s+")[0]; a.ui.post(this::showInfo); } catch (Exception ignored) { }
+        });
     }
 
     void showInfo() {
         if (tInfo == null) return;
         JSONObject st = a.lastStatus;
-        String board = st != null ? st.optString("id") + " has " + st.optString("fw") : "not connected";
-        tInfo.setText("Board: " + board + "\nOnline latest: " + (latest.isEmpty() ? "?" : latest)
-                + "\nDownloaded in app: " + (dlVersion().isEmpty() ? "nothing yet" : dlVersion()
-                + String.format(java.util.Locale.US, " (%d KB)", file().length() / 1024)));
+        String nw = newest();
+        StringBuilder b = new StringBuilder();
+        b.append("Newest: ").append(nw.isEmpty() ? "? (tap Download)" : nw)
+                .append(dlVersion().isEmpty() ? "" : "  · in app " + file().length() / 1024 + " KB").append("\n\n");
+        if (st == null) b.append("Not connected to a board");
+        else {
+            String fw = st.optString("fw");
+            b.append(String.format("%-6s %-6s %s  (this board, %s)\n", st.optString("id"), fw,
+                    nw.isEmpty() ? "" : older(fw, nw) ? "⬆" : "✓", a.tcpUp ? "Wi-Fi" : "Bluetooth"));
+            org.json.JSONArray pa = st.optJSONArray("peers");
+            if (pa != null) for (int i = 0; i < pa.length(); i++) {
+                JSONObject p = pa.optJSONObject(i);
+                if (p == null) continue;
+                String pf = p.optString("fw", "?");
+                boolean lost = "lost".equals(p.optString("via"));
+                b.append(String.format("%-6s %-6s %s  (%s)\n", p.optString("id"), pf,
+                        lost ? "–" : pf.equals("?") ? "?" : nw.isEmpty() ? "" : older(pf, nw) ? "⬆" : "✓",
+                        lost ? "not heard" : MainActivity.viaName(p.optString("via"))));
+            }
+            b.append("\n✓ up to date · ⬆ needs update · ? older firmware (shows after its update)");
+        }
+        tInfo.setText(b.toString());
+        // after this board restarted on the new firmware, continue with the others
+        if (pendingSpread && st != null && a.connected() && !nw.isEmpty() && !older(st.optString("fw"), nw)) {
+            pendingSpread = false;
+            a.send("SPREAD all");
+            a.toast("This board is on " + st.optString("fw") + " - now updating the other boards");
+        }
+    }
+
+    /** one tap: download if needed -> install on this board if needed -> this board updates the others */
+    void updateAll() {
+        if (!a.connected()) { a.toast("Connect to a board first"); return; }
+        if (!file().exists() || (!latest.isEmpty() && older(dlVersion(), latest))) {
+            autoFlow = true;
+            download();
+            return;
+        }
+        JSONObject st = a.lastStatus;
+        String fw = st != null ? st.optString("fw") : "";
+        if (older(fw, dlVersion())) {
+            if (!a.tcpUp) {
+                a.toast("Board " + a.myBoard + " needs " + dlVersion() + " first: join its Wi-Fi \"C3-" + a.myBoard + "\" (password 12345678), then tap again");
+                return;
+            }
+            a.confirm("Update board " + a.myBoard + " (" + fw + " → " + dlVersion() + "), then it updates all other boards it hears?\n\n"
+                    + "~1 min per board. Keep the phone near.", () -> { pendingSpread = true; begin(); });
+            return;
+        }
+        a.confirm("Board " + a.myBoard + " already has " + fw + ". Send it to all other boards now?", () -> a.send("SPREAD all"));
     }
 
     // ---------------- download ----------------
@@ -93,9 +164,13 @@ class FwUpdate {
                 try (FileOutputStream o = new FileOutputStream(file())) { o.write(bin); }
                 a.prefs.edit().putString("fwDlVer", ver).putString("fwDlSha", sha(bin)).apply();
                 latest = ver;
-                a.ui.post(() -> { a.toast("Firmware " + ver + " downloaded (" + bin.length / 1024 + " KB)"); showInfo(); });
+                a.ui.post(() -> {
+                    a.toast("Firmware " + ver + " downloaded (" + bin.length / 1024 + " KB)");
+                    showInfo();
+                    if (autoFlow) { autoFlow = false; updateAll(); }
+                });
             } catch (Exception e) {
-                a.ui.post(() -> a.toast("Download failed: " + e.getMessage() + " - is the phone online?"));
+                a.ui.post(() -> { autoFlow = false; a.toast("Download failed: " + e.getMessage() + " - is the phone online?"); });
             }
         });
     }
@@ -216,6 +291,7 @@ class FwUpdate {
     void fail(String why) {
         if (!busy) return;
         busy = false;
+        pendingSpread = false;
         if (tMsg != null) tMsg.setText("✗ Update failed: " + why + "\nThe board keeps its old firmware.");
         if (dlg != null) dlg.getButton(AlertDialog.BUTTON_NEGATIVE).setText("Close");
         a.log("⬆ Update failed: " + why);
