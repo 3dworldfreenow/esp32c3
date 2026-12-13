@@ -252,7 +252,7 @@ struct Sha256 {
 };
 Sha256 otaSha;
 uint32_t radioBusyUntil = 0;   // millis: until then Bluetooth Long Range listening stays paused
-bool radioBusy() { return otaUser >= 0 || millis() < radioBusyUntil; }
+#define radioBusy() (otaUser >= 0 || millis() < radioBusyUntil)   // a macro: a function here would confuse the Arduino prototype generator
 // Board location: from the connected phone's GPS (LOC) or saved once for a fixed board (SET loc)
 float myLat = 0, myLon = 0;
 bool locFixed = false;
