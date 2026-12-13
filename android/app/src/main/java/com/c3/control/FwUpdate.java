@@ -69,7 +69,7 @@ class FwUpdate {
         a.toast("Downloading firmware…");
         a.io.execute(() -> {
             try {
-                String ver = new String(get(BASE + "fw-version.txt"), "UTF-8").trim();
+                String ver = new String(get(BASE + "fw-version.txt"), "UTF-8").trim().split("\\s+")[0];
                 byte[] bin = get(BASE + "C3_Control-app.bin");
                 if (bin.length < 100_000 || (bin[0] & 0xFF) != 0xE9) throw new Exception("file is not a firmware image");
                 try (FileOutputStream o = new FileOutputStream(file())) { o.write(bin); }

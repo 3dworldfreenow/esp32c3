@@ -34,7 +34,7 @@ jobs:
         run: |
           arduino-cli compile --fqbn esp32:esp32:makergo_c3_supermini:PartitionScheme=min_spiffs \
             --output-dir out/C3_Control firmware/C3_Control
-          grep -o 'FW_VERSION "[^"]*"' firmware/C3_Control/C3_Control.ino | cut -d'"' -f2 > out/C3_Control/fw-version.txt
+          grep -m1 '^#define FW_VERSION' firmware/C3_Control/C3_Control.ino | cut -d'"' -f2 > out/C3_Control/fw-version.txt
           cat out/C3_Control/fw-version.txt
 
       - name: Compile C3_Antenna_Test
