@@ -171,17 +171,17 @@ public class MainActivity extends Activity {
     MediaPlayer player;
 
     // UI
-    LinearLayout root, chatList, boardsList, pktList, setPage;
+    LinearLayout root, chatList, boardsList, pktList, setPage, mapList;
     ScrollView chatScroll;
-    final View[] pages = new View[5];
+    final View[] pages = new View[6];
     final RadarPage radar = new RadarPage(this);
-    final TextView[] navItems = new TextView[5];
+    final TextView[] navItems = new TextView[6];
     TextView tTitle, tState, tNet, tPhone, tLink, tLog;
     Button bConnect, bTo, bMon, bMic;
     EditText eKey, eMsg, eName, eNet;
     CheckBox cAuto, cLr;
     final List<String> logLines = new ArrayList<>();
-    static final String[] PAGE_TITLES = {"Chat", "Boards", "Packets", "Settings", "Wi-Fi Radar"};
+    static final String[] PAGE_TITLES = {"Chat", "Boards", "Packets", "Settings", "Wi-Fi Radar", "Map & Location"};
 
     // ================================================================
     //  Lifecycle
@@ -291,6 +291,7 @@ public class MainActivity extends Activity {
         pages[2] = buildPackets();
         pages[3] = scrollOf(setPage = vbox());
         pages[4] = radar.build();
+        pages[5] = scrollOf(mapList = vbox());
         buildSettings();
         for (View v : pages) content.addView(v, new FrameLayout.LayoutParams(-1, -1));
 
@@ -298,14 +299,14 @@ public class MainActivity extends Activity {
         LinearLayout nav = new LinearLayout(this);
         nav.setBackgroundColor(SURF);
         nav.setPadding(dp(6), dp(6), dp(6), dp(6));
-        String[][] items = {{"💬", "Chat"}, {"📡", "Boards"}, {"🧾", "Packets"}, {"⚙", "Settings"}, {"📶", "Radar"}};
-        int[] order = {0, 1, 4, 2, 3};   // Radar sits in the middle of the bar
+        String[][] items = {{"💬", "Chat"}, {"📡", "Boards"}, {"🧾", "Packets"}, {"⚙", "Settings"}, {"📶", "Radar"}, {"🗺", "Map"}};
+        int[] order = {0, 1, 5, 4, 2, 3};
         for (int i : order) {
             final int k = i;
             TextView t = new TextView(this);
             t.setText(items[i][0] + "\n" + items[i][1]);
             t.setGravity(Gravity.CENTER);
-            t.setTextSize(12);
+            t.setTextSize(11);
             t.setPadding(0, dp(6), 0, dp(6));
             t.setOnClickListener(v -> showPage(k));
             navItems[i] = t;
@@ -319,12 +320,13 @@ public class MainActivity extends Activity {
     }
 
     void showPage(int k) {
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < pages.length; i++) {
             pages[i].setVisibility(i == k ? View.VISIBLE : View.GONE);
             navItems[i].setTextColor(i == k ? ACC : DIM);
             navItems[i].setBackground(i == k ? round(Color.rgb(30, 48, 74), 16) : null);
         }
         tTitle.setText(PAGE_TITLES[k]);
+        if (k == 5) renderMap();
     }
 
     View buildChat() {
@@ -483,18 +485,9 @@ public class MainActivity extends Activity {
                 pill("Far mode OFF (all)", CARD2, TXT, v -> confirm("Turn off Far mode on all boards? Boards restart with Wi-Fi back on.",
                         () -> setOnAll("far", "0")))));
 
-        g = group(s, "📍  Location (distance, map, aiming)");
-        g.addView(text("Boards have no GPS. Your phone tells its board where it is; boards share it with each other "
-                + "(encrypted). For a board that stays in one place (roof), stand next to it and save its spot.", 12, false, DIM));
-        g.addView(check("Share my phone's location with my board", "shareloc", true));
-        g.addView(row(
-                pill("Save this spot for my board", BLUE, Color.WHITE, v -> {
-                    if (!geo.fix) { toast("No GPS fix yet - go outside and wait a moment"); return; }
-                    confirm(String.format(java.util.Locale.US, "Save %.5f, %.5f (±%d m) as this board's fixed location?", geo.lat, geo.lon, Math.round(geo.acc)),
-                            () -> send(String.format(java.util.Locale.US, "SET loc %.5f,%.5f", geo.lat, geo.lon)));
-                }),
-                pill("Clear saved spot", CARD2, TXT, v -> send("SET loc 0,0"))));
-        g.addView(row(pill("📋 Range test log", CARD2, TXT, v -> showRangeLog())));
+        g = group(s, "📍  Location");
+        g.addView(text("Map, distances, saved board spots, Aim mode and the range test log are on the 🗺 Map page.", 12, false, DIM));
+        g.addView(row(pill("Open Map page", CARD2, TXT, v -> showPage(5))));
 
         g = group(s, "🔵  This board - Bluetooth & identity");
         g.addView(row(
@@ -1144,7 +1137,6 @@ public class MainActivity extends Activity {
             return;
         }
         JSONObject s = lastStatus;
-        boardsList.addView(mapCard(s));
         StringBuilder me = new StringBuilder();
         me.append("Wi-Fi ").append(s.optInt("wifi") == 1 ? s.optDouble("wtx") + " dBm · ch " + s.optInt("ch") : "OFF")
                 .append(" · BLE ").append(s.optInt("btx")).append(" dBm").append(s.optInt("blelr") == 1 ? " LR" : "")
@@ -1262,11 +1254,16 @@ public class MainActivity extends Activity {
     Geo.MapView mapView;
     Geo.AimView aimView;
     boolean geoOn;
+    long lastMapRender;
 
     void startGeo() {
         if (geoOn) return;
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
                 && checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) return;
+        geo.onChange = () -> {
+            long now = System.currentTimeMillis();
+            if (now - lastMapRender > 5000 && pages[5].getVisibility() == View.VISIBLE) { lastMapRender = now; renderMap(); }
+        };
         geo.start(this);
         geoOn = true;
     }
@@ -1288,32 +1285,158 @@ public class MainActivity extends Activity {
         return best;
     }
 
-    LinearLayout mapCard(JSONObject s) {
+    boolean mapNorthUp;
+
+    // ================= Map & Location page =================
+    void renderMap() {
+        if (mapList == null) return;
+        mapList.removeAllViews();
+        mapList.setPadding(dp(12), dp(8), dp(12), dp(24));
+        JSONObject s = lastStatus;
+
+        // --- status line: phone GPS, compass, where this board's position comes from
+        boolean permOk = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                || checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+        String gps = !permOk ? "❌ Location permission off - tap Allow below"
+                : geo.fix ? (geo.acc <= 20 ? "🟢" : "🟠") + " Phone GPS ±" + Math.round(geo.acc) + " m"
+                : "⚪ Phone GPS: searching… (go outside, wait ~30 s)";
+        String comp = geo.hasCompass ? " · 🧭 compass " + Math.round(geo.heading) + "° " + Geo.compass(geo.heading) : " · no compass";
+        String src = s == null ? "Not connected to a board"
+                : "Board " + s.optString("id") + ": " + (s.optInt("lfix") == 1 ? "📌 saved spot"
+                : s.has("la") ? "📱 from your phone GPS" : "no location yet");
+        LinearLayout st = card("📍 " + src, s != null && s.has("la") ? GREEN : ORANGE, gps + comp, null);
+        if (!permOk) st.addView(row(pill("Allow location", BLUE, Color.WHITE, v -> askPermissions())));
+        mapList.addView(st);
+
+        // --- the map
         if (mapView == null) { mapView = new Geo.MapView(this); mapView.geo = geo; }
-        mapView.meId = s.optString("id");
-        mapView.meKnown = s.has("la") || geo.fix;
-        mapView.meLat = s.has("la") ? s.optDouble("la") : geo.lat;
-        mapView.meLon = s.has("la") ? s.optDouble("lo") : geo.lon;
+        mapView.rotate = !mapNorthUp;
         mapView.pts.clear();
-        JSONArray pa = s.optJSONArray("peers");
-        int noLoc = 0;
-        if (pa != null) for (int i = 0; i < pa.length(); i++) {
-            JSONObject p = pa.optJSONObject(i);
-            if (p == null || "lost".equals(p.optString("via"))) continue;
-            if (p.has("la")) mapView.pts.add(new Geo.Pt(p.optString("id"), p.optDouble("la"), p.optDouble("lo"), bestRssi(p)));
-            else noLoc++;
+        mapView.meKnown = false;
+        List<JSONObject> boards = new ArrayList<>();
+        if (s != null) {
+            mapView.meId = s.optString("id");
+            mapView.meKnown = s.has("la") || geo.fix;
+            mapView.meLat = s.has("la") ? s.optDouble("la") : geo.lat;
+            mapView.meLon = s.has("la") ? s.optDouble("lo") : geo.lon;
+            JSONArray pa = s.optJSONArray("peers");
+            if (pa != null) for (int i = 0; i < pa.length(); i++) {
+                JSONObject p = pa.optJSONObject(i);
+                if (p == null) continue;
+                boards.add(p);
+                if (p.has("la") && !"lost".equals(p.optString("via")))
+                    mapView.pts.add(new Geo.Pt(p.optString("id"), p.optDouble("la"), p.optDouble("lo"), bestRssi(p)));
+            }
         }
-        LinearLayout box = vbox();
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-        lp.setMargins(0, 0, 0, dp(10));
-        box.setLayoutParams(lp);
         if (mapView.getParent() != null) ((ViewGroup) mapView.getParent()).removeView(mapView);
-        box.addView(mapView, new LinearLayout.LayoutParams(-1, dp(260)));
-        String gps = geo.fix ? "Phone GPS ±" + Math.round(geo.acc) + " m" : "Phone GPS: waiting… (go outside)";
-        box.addView(text("🗺 " + gps + (s.optInt("lfix") == 1 ? " · board has a saved spot" : "")
-                + (noLoc > 0 ? " · " + noLoc + " board(s) without location yet" : ""), 12, false, DIM));
-        box.addView(row(pill("🗺 All boards in Google Maps", CARD2, TXT, v -> openMaps(null))));
-        return box;
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(-1, dp(340));
+        mlp.setMargins(0, dp(6), 0, dp(4));
+        mapList.addView(mapView, mlp);
+        mapList.addView(text("Dots: 🟢 strong (≥ -85) · 🟠 OK (≥ -97) · 🔴 weak · rings show distance", 11, false, DIM));
+        mapList.addView(row(
+                pill(mapNorthUp ? "🧭 Follow compass" : "⬆ North up", CARD2, TXT, v -> { mapNorthUp = !mapNorthUp; renderMap(); }),
+                pill("🗺 Google Maps", CARD2, TXT, v -> openMaps(null))));
+
+        // --- one row per board
+        TextView h = text("Boards", 15, true, ACC);
+        h.setPadding(dp(4), dp(14), 0, dp(4));
+        mapList.addView(h);
+        if (boards.isEmpty()) mapList.addView(text(s == null ? "Connect to a board first." : "No other boards heard yet.", 13, false, DIM));
+        for (JSONObject p : boards) {
+            String id = p.optString("id");
+            boolean lost = "lost".equals(p.optString("via"));
+            int r = bestRssi(p);
+            String link = linkSummary(p);
+            StringBuilder b = new StringBuilder();
+            if (p.has("la") && s != null && (s.has("la") || geo.fix)) {
+                double la0 = s.has("la") ? s.optDouble("la") : geo.lat, lo0 = s.has("la") ? s.optDouble("lo") : geo.lon;
+                double dm = Geo.dist(la0, lo0, p.optDouble("la"), p.optDouble("lo"));
+                double br = Geo.bearing(la0, lo0, p.optDouble("la"), p.optDouble("lo"));
+                b.append("📏 ").append(Geo.fmtDist(dm)).append("   🧭 ").append(Math.round(br)).append("° ").append(Geo.compass(br));
+            } else b.append(p.has("la") ? "📏 waiting for this board's location" : "📏 no location from " + id + " yet");
+            b.append("\n📶 ").append(lost ? "lost" : link).append(" · seen ").append(p.optInt("age")).append(" s ago");
+            LinearLayout c = card("● " + boardLabel(id, p.optString("nick")), lost ? RED : Geo.rssiColor(r), b.toString(), null);
+            c.addView(row(
+                    pill("🎯 Aim", ORANGE, Color.WHITE, v -> openAim(id)),
+                    pill("📶 Ping", CARD2, TXT, v -> quickPing(id, p)),
+                    pill("🗺 Route", CARD2, TXT, v -> openMaps(id))));
+            String res = lastPingText(id);
+            if (res != null) c.addView(text("Last ping: " + res, 12, false, DIM));
+            mapList.addView(c);
+        }
+
+        // --- location controls
+        TextView h2 = text("This board's location", 15, true, ACC);
+        h2.setPadding(dp(4), dp(14), 0, dp(4));
+        mapList.addView(h2);
+        LinearLayout lc = vbox();
+        lc.addView(text("Boards have no GPS. Your phone tells its board where it is, and boards share it (encrypted). "
+                + "For a board that stays in one place (roof), stand next to it and save its spot - then it keeps it without a phone.", 12, false, DIM));
+        lc.addView(check("Share my phone's location with my board", "shareloc", true));
+        lc.addView(row(
+                pill("📌 Save this spot", BLUE, Color.WHITE, v -> {
+                    if (!geo.fix) { toast("No GPS fix yet - go outside and wait a moment"); return; }
+                    confirm(String.format(java.util.Locale.US, "Save %.5f, %.5f (±%d m) as this board's fixed spot?", geo.lat, geo.lon, Math.round(geo.acc)),
+                            () -> send(String.format(java.util.Locale.US, "SET loc %.5f,%.5f", geo.lat, geo.lon)));
+                }),
+                pill("Clear spot", CARD2, TXT, v -> confirm("Clear this board's saved spot? It will use the phone's GPS again.", () -> send("SET loc 0,0")))));
+        mapList.addView(lc);
+
+        // --- range log preview
+        TextView h3 = text("Range test log", 15, true, ACC);
+        h3.setPadding(dp(4), dp(14), 0, dp(4));
+        mapList.addView(h3);
+        String all = prefs.getString("rlog", "");
+        String[] lines = all.isEmpty() ? new String[0] : all.split("\n");
+        StringBuilder rl = new StringBuilder();
+        for (int i = lines.length - 1; i >= 0 && i >= lines.length - 5; i--) rl.append(niceLogLine(lines[i])).append("\n");
+        TextView lt = text(lines.length == 0 ? "Every ping is saved here with distance and signal. Use 📶 Ping or the link Ping buttons."
+                : rl.toString().trim(), 12, false, TXT);
+        lt.setTypeface(Typeface.MONOSPACE);
+        mapList.addView(lt);
+        mapList.addView(row(pill("📋 Full log / share CSV", CARD2, TXT, v -> showRangeLog())));
+    }
+
+    // best working link of a board, for the map page
+    String linkSummary(JSONObject p) {
+        JSONArray lk = p.optJSONArray("lk");
+        String[] nm = {"BT LR", "ESP-NOW", "ESP-NOW LR"};
+        StringBuilder b = new StringBuilder();
+        if (lk != null) for (int i = 0; i < 3; i++) {
+            int v = lk.optInt(i);
+            if (v != 0) b.append(b.length() > 0 ? " · " : "").append(nm[i]).append(v < -1 ? " " + v : "");
+        }
+        if (lk != null && lk.optInt(3) != 0) b.append(b.length() > 0 ? " · " : "").append("Wi-Fi");
+        return b.length() > 0 ? b.toString() : viaName(p.optString("via")) + (p.optInt("rssi") != 0 ? " " + p.optInt("rssi") + " dBm" : "");
+    }
+
+    // ping over the best live link (BT LR first - it is the long-range one)
+    void quickPing(String id, JSONObject p) {
+        if (!connected()) { toast("Not connected"); return; }
+        JSONArray lk = p.optJSONArray("lk");
+        String code = "bt";
+        if (lk != null && lk.optInt(0) == 0) code = lk.optInt(2) != 0 ? "lr" : lk.optInt(1) != 0 ? "en" : lk.optInt(3) != 0 ? "wf" : "bt";
+        String key = id + "|" + code;
+        lpingRes.put(key, "…");
+        send("LPING " + id + " " + code);
+        toast("Ping " + id + " over " + Geo.AimView.linkName(code) + " …");
+        ui.postDelayed(() -> { if ("…".equals(lpingRes.get(key))) { lpingRes.put(key, "✗ no answer in 6 s"); renderMap(); } }, 6000);
+    }
+
+    String lastPingText(String id) {
+        for (String c : LK_CODE) {
+            String r = lpingRes.get(id + "|" + c);
+            if (r != null) return Geo.AimView.linkName(c) + ": " + r;
+        }
+        return null;
+    }
+
+    static String niceLogLine(String line) {
+        String[] c = line.split(",", -1);
+        if (c.length < 9) return line;
+        return c[0].substring(Math.max(0, c[0].length() - 8)) + " " + c[2] + " " + c[3] + " " + c[4]
+                + (c[5].isEmpty() ? "" : " " + c[5] + "ms") + (c[6].isEmpty() ? "" : " " + c[6] + "/" + c[7])
+                + (c[8].isEmpty() ? "" : " " + Geo.fmtDist(Double.parseDouble(c[8])));
     }
 
     void openMaps(String id) {
@@ -2136,6 +2259,7 @@ public class MainActivity extends Activity {
                     lpingRes.put(id + "|" + code, r);
                     log("Ping " + id + " over " + code + ": " + r);
                     logRange(id, code, ms, o.optInt("rssi"), o.optInt("rr"));
+                    if (pages[5].getVisibility() == View.VISIBLE) renderMap();
                     renderBoardsAgain();
                     break;
                 }
@@ -2202,6 +2326,7 @@ public class MainActivity extends Activity {
         tNet.setText((o.optInt("netdef") == 1 ? "⚠ default key" : "🔒 private") + " · " + live + " boards · "
                 + (us != null ? us.length() : 0) + " phones");
         renderBoards();
+        if (pages[5] != null && pages[5].getVisibility() == View.VISIBLE) renderMap();
 
         String k = String.valueOf(o.optLong("key", 8989));
         if (!k.equals(eKey.getText().toString().trim()) && !eKey.hasFocus()) {
