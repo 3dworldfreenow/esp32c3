@@ -176,6 +176,7 @@ public class MainActivity extends Activity {
     final View[] pages = new View[6];
     final RadarPage radar = new RadarPage(this);
     final SpeedTest speed = new SpeedTest(this);
+    final FwUpdate fw = new FwUpdate(this);
     final TextView[] navItems = new TextView[6];
     TextView tTitle, tState, tNet, tPhone, tLink, tLog;
     Button bConnect, bTo, bMon, bMic;
@@ -493,6 +494,8 @@ public class MainActivity extends Activity {
                         () -> setOnAll("far", "1"))),
                 pill("Far mode OFF (all)", CARD2, TXT, v -> confirm("Turn off Far mode on all boards? Boards restart with Wi-Fi back on.",
                         () -> setOnAll("far", "0")))));
+
+        fw.addTo(s);
 
         g = group(s, "📍  Location");
         g.addView(text("Map, distances, saved board spots, Aim mode and the range test log are on the 🗺 Map page.", 12, false, DIM));
@@ -2052,7 +2055,7 @@ public class MainActivity extends Activity {
                 if (!scanning) startScan();
                 int[] r = new int[1];
                 String a = bestOther(r);
-                if (a != null && r[0] > rssi + 10) {
+                if (a != null && r[0] > rssi + 10 && !fw.busy) {
                     if (++switchVotes >= 2) {
                         log("Switching to nearer " + name(a) + " (" + r[0] + " vs " + rssi + " dBm)");
                         bubble("moving to nearer board " + name(a), null, false, true);
@@ -2220,6 +2223,7 @@ public class MainActivity extends Activity {
         cmd = cmd.trim().replace('\n', ' ');
         if (cmd.isEmpty()) return;
         if (!connected()) { toast("Not connected"); return; }
+        if (fw.busy && tcpUp) return;   // firmware bytes are on the Wi-Fi link right now
         final String c = cmd;
         boolean quiet = c.equals("GET") || c.startsWith("LOC ") || c.startsWith("AIM ") || c.startsWith("SPEED ")
                 || (speed.active() && c.startsWith("RCMD ")) || (c.startsWith("FILE ") && !c.matches("^FILE \\S+ \\S+ 0 .*"));
@@ -2399,8 +2403,10 @@ public class MainActivity extends Activity {
     //  Messages from the board
     // ================================================================
     void handleLine(String line, String phoneVia) {
+        if (line.startsWith("#")) { speed.onBlastData(line.length() + 1); return; }   // speed-test filler
         try {
             JSONObject o = new JSONObject(line);
+            if (fw.onLine(o)) return;
             if (speed.onLine(o, line)) return;
             switch (o.optString("t")) {
                 case "st": showStatus(o); radar.updateBoards(o); break;
@@ -2533,6 +2539,7 @@ public class MainActivity extends Activity {
         tNet.setText((o.optInt("netdef") == 1 ? "⚠ default key" : "🔒 private") + " · " + live + " boards · "
                 + (us != null ? us.length() : 0) + " phones");
         renderBoards();
+        fw.showInfo();
         if (pages[5] != null && pages[5].getVisibility() == View.VISIBLE) renderMap();
 
         String k = String.valueOf(o.optLong("key", 8989));

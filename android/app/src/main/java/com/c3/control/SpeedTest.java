@@ -37,7 +37,8 @@ class SpeedTest {
     Button bBoard;
     String target = "";
 
-    static final int IDLE = 0, DOWN = 1, UP = 2, BOARD = 3, PINGS = 4;
+    static final int IDLE = 0, DOWN = 1, UP = 2, BOARD = 3, PINGS = 4, BLAST = 5;
+    float blastKBs, blastBoardKBs;
     int mode = IDLE;
     long t0, bytes, rttSum;
     int rttN, outstanding, fails;
@@ -81,6 +82,7 @@ class SpeedTest {
         root.addView(a.row(
                 a.pill("📱 Phone ↔ board", MainActivity.BLUE, Color.WHITE, v -> startPhone()),
                 a.pill("📡 Board ↔ board", MainActivity.ORANGE, Color.WHITE, v -> startBoard())));
+        root.addView(a.row(a.pill("🚀 Max speed (stream)", MainActivity.GREEN, Color.BLACK, v -> startBlast())));
         bBoard = a.pill("Other board: " + pickDefault() + " ▾", MainActivity.CARD2, MainActivity.TXT, v -> nextBoard());
         root.addView(a.row(bBoard, a.pill("■ Stop", MainActivity.CARD2, MainActivity.TXT, v -> finish("stopped"))));
 
@@ -184,6 +186,35 @@ class SpeedTest {
     }
 
     // ================================================================
+    //  Max speed: the board streams test data as fast as it can (firmware 3.19+)
+    // ================================================================
+    void startBlast() {
+        if (!a.connected()) { a.toast("Connect to a board first"); return; }
+        if (active()) return;
+        blastKBs = blastBoardKBs = 0;
+        begin(BLAST);
+        tLabel.setText("Board " + a.myBoard + " → phone, streaming over " + (a.tcpUp ? "Wi-Fi" : "Bluetooth") + " (Bluetooth LR listening paused)…");
+        a.send("BLAST " + (a.tcpUp ? 384 : 24));
+        a.ui.postDelayed(blastTick, 200);
+    }
+
+    final Runnable blastTick = new Runnable() {
+        @Override public void run() {
+            if (mode != BLAST || d == null) return;
+            long el = System.currentTimeMillis() - t0;
+            show(el > 300 ? bytes / 1.024f / el : 0);
+            if (el > 30000) { blastKBs = bytes / 1.024f / el; finish(bytes == 0 ? "no data - board needs firmware 3.19" : "timeout"); return; }
+            a.ui.postDelayed(this, 150);
+        }
+    };
+
+    void onBlastData(int n) {
+        if (mode != BLAST) return;
+        if (bytes == 0) t0 = System.currentTimeMillis();   // time from the first byte
+        bytes += n;
+    }
+
+    // ================================================================
     //  Board ↔ board: end-to-end speed + one ping per link
     // ================================================================
     void startBoard() {
@@ -223,6 +254,13 @@ class SpeedTest {
     boolean onLine(JSONObject o, String line) {
         if (!active()) return false;
         String t = o.optString("t");
+        if (mode == BLAST && t.equals("blast")) {
+            long el = Math.max(1, System.currentTimeMillis() - t0);
+            blastKBs = bytes / 1.024f / el;
+            blastBoardKBs = o.optLong("ms") > 0 ? o.optLong("bytes") / 1.024f / o.optLong("ms") : 0;
+            finish("done");
+            return true;
+        }
         if (mode == DOWN && t.equals("st")) { reply(line.length() + 1 + 4); a.lastStatus = o; return true; }
         if (mode == UP && t.equals("err") && o.optString("msg").contains("unknown")) { reply(PAD.length() + 7); return true; }
         if (mode == BOARD) {
@@ -261,6 +299,10 @@ class SpeedTest {
             saveHist(time + "  phone↔" + a.myBoard + " " + (a.tcpUp ? "WiFi" : "BT") + String.format(Locale.US, "  ↓%.1f ↑%.1f KB/s  %.0f ms", down, up, latency));
             show(Math.max(down, up));
         }
+        if (was == BLAST && blastKBs > 0) {
+            saveHist(time + "  max " + a.myBoard + "→phone " + (a.tcpUp ? "WiFi" : "BT") + String.format(Locale.US, "  %.1f KB/s", blastKBs));
+            show(blastKBs);
+        }
         if (was == PINGS || was == BOARD) {
             saveHist(time + "  " + a.myBoard + "↔" + target + String.format(Locale.US, "  %.2f KB/s  %.0f ms  %s", boardKBs, boardMs, boardVia));
             show(boardKBs);
@@ -277,6 +319,10 @@ class SpeedTest {
             b.append(String.format(Locale.US, "  Download  %7.1f KB/s  (%.0f kbit/s)\n", down, down * 8.192f));
             b.append(String.format(Locale.US, "  Upload    %7.1f KB/s  (%.0f kbit/s)\n", up, up * 8.192f));
             b.append(String.format(Locale.US, "  Latency   %7.0f ms\n\n", latency));
+        }
+        if (blastKBs > 0) {
+            b.append("🚀 Max speed board ").append(a.myBoard).append(" → phone (").append(a.tcpUp ? "Wi-Fi" : "Bluetooth").append(")\n");
+            b.append(String.format(Locale.US, "  %7.1f KB/s  (%.0f kbit/s)\n\n", blastKBs, blastKBs * 8.192f));
         }
         if (boardKBs > 0 || pingRes.length() > 0) {
             b.append("📡 Board ").append(a.myBoard).append(" ↔ ").append(target).append(boardVia.isEmpty() ? "" : " via " + boardVia).append("\n");

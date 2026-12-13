@@ -27,7 +27,7 @@ The **same firmware goes on every board** – each board takes its ID from its c
 
 - Boards Manager: **esp32 by Espressif 4.0.0 or newer**
 - Board: **MakerGO ESP32 C3 SuperMini**, USB CDC On Boot: **Enabled**,
-  Partition Scheme: **Huge APP (3MB No OTA/1MB SPIFFS)**
+  Partition Scheme: **Minimal SPIFFS (1.9MB APP with OTA/128KB SPIFFS)** (needed for over-the-air updates from the app)
 
 If upload fails: hold **BOOT**, tap **RST**, release BOOT, upload again.
 

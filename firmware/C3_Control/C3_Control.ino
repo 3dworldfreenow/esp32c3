@@ -12,7 +12,7 @@
  *  - Packet monitor for the app
  *
  * Arduino IDE: esp32 core 3.3 or 4.x, board "MakerGO ESP32 C3 SuperMini",
- *              USB CDC On Boot: Enabled, Partition: Huge APP
+ *              USB CDC On Boot: Enabled, Partition: Minimal SPIFFS (1.9MB APP with OTA)
  *
  * Phone commands (Bluetooth write or TCP line on port 8989), replies are JSON lines:
  *   AUTH <netkey>                  (Wi-Fi only, first line)
@@ -33,6 +33,8 @@
 #include <esp_wifi.h>
 #include <esp_now.h>
 #include <esp_arduino_version.h>
+#include <Update.h>
+#include "mbedtls/sha256.h"
 #if ESP_ARDUINO_VERSION_MAJOR >= 4
 #define C3_BLE4 1
 #include "host/ble_gap.h"   // ble_gap_ext_adv_active()
@@ -171,7 +173,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.18"
+#define FW_VERSION "3.19"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -194,6 +196,14 @@ WebServer web(80);
 WiFiServer tcpSrv(APP_PORT);
 WiFiUDP udp;
 bool wifiStarted = false, espNowStarted = false;
+// Over-the-air update (from the app over Wi-Fi) and fast transfers: Bluetooth listening pauses meanwhile
+int otaUser = -1;
+size_t otaSize = 0, otaGot = 0, otaNext = 0;
+uint8_t otaHash[32];
+uint32_t otaLast = 0;
+mbedtls_sha256_context otaSha;
+uint32_t radioBusyUntil = 0;   // millis: until then Bluetooth Long Range listening stays paused
+bool radioBusy() { return otaUser >= 0 || millis() < radioBusyUntil; }
 // Board location: from the connected phone's GPS (LOC) or saved once for a fixed board (SET loc)
 float myLat = 0, myLon = 0;
 bool locFixed = false;
@@ -1557,6 +1567,39 @@ void handleCommand(int u, String line) {
     delay(150);
     if (me.authed) sendUser(u, statusJson(u));
   }
+  else if (cmd == "OTA") {     // OTA <bytes> <sha256 hex>: raw firmware bytes follow on this Wi-Fi connection
+    if (users[u].kind != 2) { sendUser(u, err("firmware update needs the Wi-Fi link (join this board's hotspot)")); return; }
+    int sp2 = rest.indexOf(' ');
+    size_t sz = sp2 > 0 ? (size_t) rest.substring(0, sp2).toInt() : 0;
+    String hx = sp2 > 0 ? rest.substring(sp2 + 1) : "";
+    hx.trim();
+    if (sz < 100000 || hx.length() != 64) { sendUser(u, err("use: OTA bytes sha256")); return; }
+    for (int i = 0; i < 32; i++) otaHash[i] = (uint8_t) strtoul(hx.substring(i * 2, i * 2 + 2).c_str(), nullptr, 16);
+    if (otaUser >= 0) { Update.abort(); otaUser = -1; }
+    if (!Update.begin(sz)) { sendUser(u, err(String("no room for update: ") + Update.errorString() + " - flash once by USB with the OTA layout")); return; }
+    mbedtls_sha256_init(&otaSha);
+    mbedtls_sha256_starts(&otaSha, 0);
+    otaUser = u; otaSize = sz; otaGot = 0; otaNext = 32768; otaLast = millis();
+    radarStop();
+    Serial.printf("[ota] receiving %u bytes\n", (unsigned) sz);
+    sendUser(u, "{\"t\":\"ota\",\"st\":\"ready\",\"size\":" + String(sz) + "}\n");
+  }
+  else if (cmd == "BLAST") {   // BLAST <KB>: send that much test data as fast as possible (speed test)
+    int kb = constrain(rest.toInt(), 1, 512);
+    radioBusyUntil = millis() + 20000;
+    String line = "#";
+    while (line.length() < 199) line += (char) ('A' + line.length() % 26);
+    line += "\n";
+    uint32_t t0 = millis();
+    size_t sent = 0, want = (size_t) kb * 1024;
+    while (sent < want && millis() - t0 < 20000) {
+      sendUser(u, line);
+      sent += line.length();
+      if (users[u].kind == 2) yield(); else delay(1);
+    }
+    radioBusyUntil = millis() + 500;
+    sendUser(u, "{\"t\":\"blast\",\"bytes\":" + String(sent) + ",\"ms\":" + String(millis() - t0) + "}\n");
+  }
   else if (cmd == "LOC") {     // LOC lat,lon from the phone's GPS (ignored when this board has a saved location)
     int c = rest.indexOf(',');
     if (c > 0 && !locFixed) { myLat = rest.substring(0, c).toFloat(); myLon = rest.substring(c + 1).toFloat(); }
@@ -1677,7 +1720,10 @@ void btLinkTask() {
     }
     BLEScan scan = BLE.getScan();
     bool running = scan.isScanning();
-    if (!running || now - lastFresh > 60000) {
+    if (radioBusy()) {   // fast transfer / update: give Wi-Fi the whole radio
+      if (running) { scan.stop(); btScanOn = false; }
+      lastFresh = now;
+    } else if (!running || now - lastFresh > 60000) {
       if (!running) { btScanFix++; Serial.println("[bt] Long Range listening had stopped - restarting"); }
       btScanStart4();
       lastFresh = now;
@@ -2180,7 +2226,45 @@ void loop() {
     for (int i = 0; i < MAX_TCP; i++) {
       int u = tcpUser[i];
       if (u < 0) continue;
-      if (!tcpCli[i].connected()) { users[u] = User(); tcpUser[i] = -1; continue; }
+      if (!tcpCli[i].connected()) {
+        if (otaUser == u) { Update.abort(); otaUser = -1; Serial.println("[ota] phone left - update cancelled"); }
+        users[u] = User(); tcpUser[i] = -1; continue;
+      }
+      if (otaUser == u) {   // firmware bytes, not commands
+        uint8_t buf[1460];
+        while (tcpCli[i].available() && otaGot < otaSize) {
+          int want = (int) min((size_t) sizeof(buf), otaSize - otaGot);
+          int n = tcpCli[i].read(buf, want);
+          if (n <= 0) break;
+          if (Update.write(buf, n) != (size_t) n) {
+            sendUser(u, err(String("update write failed: ") + Update.errorString()));
+            Update.abort(); otaUser = -1; break;
+          }
+          mbedtls_sha256_update(&otaSha, buf, n);
+          otaGot += n; otaLast = millis();
+          if (otaGot >= otaNext) {
+            otaNext += 32768;
+            sendUser(u, "{\"t\":\"ota\",\"st\":\"prog\",\"got\":" + String(otaGot) + ",\"size\":" + String(otaSize) + "}\n");
+          }
+        }
+        if (otaUser == u && otaGot >= otaSize) {
+          uint8_t h[32];
+          mbedtls_sha256_finish(&otaSha, h);
+          mbedtls_sha256_free(&otaSha);
+          otaUser = -1;
+          if (memcmp(h, otaHash, 32) != 0) { Update.abort(); sendUser(u, err("update damaged in transfer (checksum) - nothing changed, try again")); }
+          else if (!Update.end(true)) sendUser(u, err(String("update failed: ") + Update.errorString()));
+          else {
+            Serial.println("[ota] update OK - restarting");
+            sendUser(u, "{\"t\":\"ota\",\"st\":\"done\"}\n");
+            deferredRestart = true; deferredAt = millis();
+          }
+        } else if (otaUser == u && millis() - otaLast > 20000) {
+          Update.abort(); otaUser = -1;
+          sendUser(u, err("update stopped - no data for 20 s"));
+        }
+        continue;
+      }
       while (tcpCli[i].available()) {
         char ch = tcpCli[i].read();
         if (ch == '\n') { handleCommand(u, tcpBuf[i]); tcpBuf[i] = ""; }

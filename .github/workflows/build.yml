@@ -32,8 +32,10 @@ jobs:
 
       - name: Compile C3_Control
         run: |
-          arduino-cli compile --fqbn esp32:esp32:makergo_c3_supermini:PartitionScheme=huge_app \
+          arduino-cli compile --fqbn esp32:esp32:makergo_c3_supermini:PartitionScheme=min_spiffs \
             --output-dir out/C3_Control firmware/C3_Control
+          grep -o 'FW_VERSION "[^"]*"' firmware/C3_Control/C3_Control.ino | cut -d'"' -f2 > out/C3_Control/fw-version.txt
+          cat out/C3_Control/fw-version.txt
 
       - name: Compile C3_Antenna_Test
         run: |
@@ -44,7 +46,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: C3_Control-firmware
-          path: out/C3_Control/*.merged.bin
+          path: |
+            out/C3_Control/*.merged.bin
+            out/C3_Control/C3_Control.ino.bin
+            out/C3_Control/fw-version.txt
 
   firmware-core3:
     name: Compile firmware on core 3.3
@@ -63,7 +68,7 @@ jobs:
             echo "== $f"; grep -E "BLUEDROID_ENABLED|NIMBLE_ENABLED|BLE_50|EXT_ADV|EXT_SCAN|NIMBLE_MAX_EXT|LL_CFG_FEAT_LE_CODED|NIMBLE_EXT|CSI_ENABLED" "$f" || true; done
       - name: Compile C3_Control
         run: |
-          arduino-cli compile --fqbn esp32:esp32:makergo_c3_supermini:PartitionScheme=huge_app firmware/C3_Control
+          arduino-cli compile --fqbn esp32:esp32:makergo_c3_supermini:PartitionScheme=min_spiffs firmware/C3_Control
 
   android:
     name: Build Android app
@@ -107,8 +112,10 @@ jobs:
         run: |
           cp dl/C3Control-apk/app-debug.apk C3Control.apk
           cp dl/C3_Control-firmware/*.merged.bin C3_Control-firmware.bin
+          cp dl/C3_Control-firmware/C3_Control.ino.bin C3_Control-app.bin
+          cp dl/C3_Control-firmware/fw-version.txt fw-version.txt
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest C3Control.apk C3_Control-firmware.bin \
+          gh release create latest C3Control.apk C3_Control-firmware.bin C3_Control-app.bin fw-version.txt \
             --target "${{ github.sha }}" \
             --title "C3 Control - latest build" \
-            --notes "C3Control.apk: install on Android 8+. C3_Control-firmware.bin: full flash image for ESP32-C3 SuperMini (flash at address 0x0)."
+            --notes "C3Control.apk: install on Android 8+. C3_Control-firmware.bin: full flash image for ESP32-C3 SuperMini (flash at address 0x0). C3_Control-app.bin: app-only image used by the app for over-the-air updates."

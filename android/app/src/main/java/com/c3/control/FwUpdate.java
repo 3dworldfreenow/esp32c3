@@ -1,0 +1,196 @@
+package com.c3.control;
+
+import android.app.AlertDialog;
+import android.graphics.Color;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.TextView;
+
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.security.MessageDigest;
+
+/**
+ * Over-the-air firmware update, done entirely by the app:
+ *  1. download the newest app-only firmware from the GitHub release (needs internet once),
+ *  2. send it to the board over the Wi-Fi link (phone joined the board's hotspot),
+ *     the board checks a SHA-256 checksum, installs it in its spare slot and restarts.
+ * If anything goes wrong the board keeps running its old firmware.
+ */
+class FwUpdate {
+    static final String BASE = "https://github.com/3dworldfreenow/esp32c3/releases/download/latest/";
+    final MainActivity a;
+    volatile boolean busy;          // while true no other commands go out on the Wi-Fi link
+    String latest = "";
+    AlertDialog dlg;
+    ProgressBar bar;
+    TextView tMsg;
+    TextView tInfo;
+
+    FwUpdate(MainActivity a) { this.a = a; }
+
+    File file() { return new File(a.getFilesDir(), "fw-app.bin"); }
+
+    String dlVersion() { return file().exists() ? a.prefs.getString("fwDlVer", "") : ""; }
+
+    /** settings card */
+    void addTo(LinearLayout s) {
+        LinearLayout g = a.group(s, "⬆  Firmware update (over the air)");
+        g.addView(a.text("No USB needed: the app downloads the newest firmware, then sends it to your board over Wi-Fi. "
+                + "The board checks it and keeps its old firmware if anything goes wrong.", 12, false, MainActivity.DIM));
+        tInfo = a.text("", 13, false, MainActivity.TXT);
+        g.addView(tInfo);
+        g.addView(a.row(
+                a.pill("1 · Download latest", MainActivity.CARD2, MainActivity.TXT, v -> download()),
+                a.pill("2 · Install on board", MainActivity.BLUE, Color.WHITE, v -> install())));
+        g.addView(a.text("Step 2 needs the Wi-Fi link: join the board's hotspot C3-xxxx (password 12345678) and wait for \"Wi-Fi\" in the top bar. "
+                + "One-time: boards flashed before version 3.19 need one last USB flash (new memory layout) - after that, updates are over the air.", 11, false, MainActivity.DIM));
+        showInfo();
+    }
+
+    void showInfo() {
+        if (tInfo == null) return;
+        JSONObject st = a.lastStatus;
+        String board = st != null ? st.optString("id") + " has " + st.optString("fw") : "not connected";
+        tInfo.setText("Board: " + board + "\nOnline latest: " + (latest.isEmpty() ? "?" : latest)
+                + "\nDownloaded in app: " + (dlVersion().isEmpty() ? "nothing yet" : dlVersion()
+                + String.format(java.util.Locale.US, " (%d KB)", file().length() / 1024)));
+    }
+
+    // ---------------- download ----------------
+    void download() {
+        a.toast("Downloading firmware…");
+        a.io.execute(() -> {
+            try {
+                String ver = new String(get(BASE + "fw-version.txt"), "UTF-8").trim();
+                byte[] bin = get(BASE + "C3_Control-app.bin");
+                if (bin.length < 100_000 || (bin[0] & 0xFF) != 0xE9) throw new Exception("file is not a firmware image");
+                try (FileOutputStream o = new FileOutputStream(file())) { o.write(bin); }
+                a.prefs.edit().putString("fwDlVer", ver).putString("fwDlSha", sha(bin)).apply();
+                latest = ver;
+                a.ui.post(() -> { a.toast("Firmware " + ver + " downloaded (" + bin.length / 1024 + " KB)"); showInfo(); });
+            } catch (Exception e) {
+                a.ui.post(() -> a.toast("Download failed: " + e.getMessage() + " - is the phone online?"));
+            }
+        });
+    }
+
+    static byte[] get(String url) throws Exception {
+        for (int hop = 0; hop < 5; hop++) {   // GitHub redirects to its file server
+            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+            c.setInstanceFollowRedirects(false);
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(30000);
+            int code = c.getResponseCode();
+            if (code >= 300 && code < 400) { url = c.getHeaderField("Location"); c.disconnect(); continue; }
+            if (code != 200) throw new Exception("HTTP " + code);
+            try (InputStream in = c.getInputStream()) {
+                java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) > 0) b.write(buf, 0, n);
+                return b.toByteArray();
+            }
+        }
+        throw new Exception("too many redirects");
+    }
+
+    static String sha(byte[] b) throws Exception {
+        byte[] h = MessageDigest.getInstance("SHA-256").digest(b);
+        StringBuilder s = new StringBuilder();
+        for (byte x : h) s.append(String.format("%02x", x));
+        return s.toString();
+    }
+
+    // ---------------- install ----------------
+    void install() {
+        if (!file().exists()) { a.toast("Download the firmware first (step 1)"); return; }
+        if (!a.connected() || !a.tcpUp) { a.toast("Connect to the board over Wi-Fi first (join its hotspot C3-xxxx)"); return; }
+        JSONObject st = a.lastStatus;
+        String cur = st != null ? st.optString("fw") : "?";
+        a.confirm("Install firmware " + dlVersion() + " on board " + a.myBoard + " (now " + cur + ")?\n\n"
+                + "Takes about 20-60 s. Keep the phone near the board. The board restarts at the end.", this::begin);
+    }
+
+    void begin() {
+        busy = true;
+        LinearLayout box = a.vbox();
+        box.setPadding(a.dp(20), a.dp(12), a.dp(20), a.dp(8));
+        tMsg = a.text("Asking the board to get ready…", 14, false, MainActivity.TXT);
+        box.addView(tMsg);
+        bar = new ProgressBar(a, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(1000);
+        box.addView(bar);
+        dlg = new AlertDialog.Builder(a).setTitle("⬆ Updating board " + a.myBoard).setView(box).setCancelable(false)
+                .setNegativeButton("Hide", null).create();
+        dlg.show();
+        long size = file().length();
+        String shaHex = a.prefs.getString("fwDlSha", "");
+        a.io.execute(() -> a.tcpWrite("OTA " + size + " " + shaHex));
+        a.ui.postDelayed(() -> { if (busy && bar.getProgress() == 0 && tMsg.getText().toString().startsWith("Asking")) fail("board did not answer - is it on firmware 3.19 with the OTA layout?"); }, 8000);
+    }
+
+    /** lines from the board; true = handled */
+    boolean onLine(JSONObject o) {
+        String t = o.optString("t");
+        if (t.equals("ota")) {
+            switch (o.optString("st")) {
+                case "ready": stream(); break;
+                case "prog": {
+                    long got = o.optLong("got"), size = Math.max(1, o.optLong("size"));
+                    if (bar != null) bar.setProgress((int) (got * 1000 / size));
+                    if (tMsg != null) tMsg.setText(String.format(java.util.Locale.US, "Board installed %d of %d KB…", got / 1024, size / 1024));
+                    break;
+                }
+                case "done":
+                    busy = false;
+                    if (bar != null) bar.setProgress(1000);
+                    if (tMsg != null) tMsg.setText("✓ Update installed and checked. The board is restarting - it reconnects in ~10 s.");
+                    a.log("⬆ Board " + a.myBoard + " updated to " + dlVersion());
+                    if (dlg != null) dlg.getButton(AlertDialog.BUTTON_NEGATIVE).setText("Close");
+                    break;
+            }
+            return true;
+        }
+        if (busy && t.equals("err")) { fail(o.optString("msg")); return true; }
+        return false;
+    }
+
+    void stream() {
+        if (tMsg != null) tMsg.setText("Sending firmware…");
+        a.io.execute(() -> {
+            try (FileInputStream in = new FileInputStream(file())) {
+                OutputStream out = a.tcpOut;
+                if (out == null) throw new Exception("Wi-Fi link lost");
+                byte[] buf = new byte[4096];
+                long sent = 0, size = file().length();
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                    sent += n;
+                    final long s = sent;
+                    if ((s & 0x7FFF) < 4096) a.ui.post(() -> { if (tMsg != null && bar != null && bar.getProgress() < 1000)
+                        tMsg.setText(String.format(java.util.Locale.US, "Sending… %d of %d KB", s / 1024, size / 1024)); });
+                }
+                out.flush();
+            } catch (Exception e) {
+                a.ui.post(() -> fail(e.getMessage()));
+            }
+        });
+    }
+
+    void fail(String why) {
+        if (!busy) return;
+        busy = false;
+        if (tMsg != null) tMsg.setText("✗ Update failed: " + why + "\nThe board keeps its old firmware.");
+        if (dlg != null) dlg.getButton(AlertDialog.BUTTON_NEGATIVE).setText("Close");
+        a.log("⬆ Update failed: " + why);
+    }
+}
