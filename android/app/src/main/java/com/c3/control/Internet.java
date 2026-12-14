@@ -230,7 +230,10 @@ class Internet {
                 } else b.append("⏳ joining…");
                 if (net.optString("err").length() > 0) b.append("\n⚠ ").append(net.optString("err"));
                 if (net.optString("srv").length() > 0) b.append("\n☁ Server ").append(net.optString("srv")).append(": ")
-                        .append(net.optInt("srvok") == 1 ? "✓ reporting" : net.optString("srverr").isEmpty() ? "waiting…" : "✗ " + net.optString("srverr"));
+                        .append(net.optInt("srvok") == 1 ? "✓ reporting" : !net.optString("srverr").isEmpty() ? "✗ " + net.optString("srverr")
+                                : net.optInt("srvbusy") > 0 ? "sending report " + net.optInt("srvn") + "… " + net.optInt("srvbusy") + " s"
+                                : net.has("srvn") ? "waiting… (" + net.optInt("srvn") + " tries)" : "waiting…")
+                        .append(net.has("heap") ? " · memory " + net.optInt("heap") + " KB (block " + net.optInt("blk") + ")" : "");
             } else if (net == null) b.append("This board ").append(me).append(" needs firmware 3.24+ for internet (⬆ Firmware update)");
             else b.append("This board ").append(me).append(": no router");
             JSONArray pa = st.optJSONArray("peers");

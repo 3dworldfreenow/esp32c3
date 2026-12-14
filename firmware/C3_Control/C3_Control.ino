@@ -184,7 +184,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.29"
+#define FW_VERSION "3.30"
 // Built-in defaults (the app can change all of them). A private build adds c3_private.h with
 // C3_DEF_GW_SSID / C3_DEF_GW_PASS (router to share) and C3_DEF_SKEY (online server key).
 #if __has_include("c3_private.h")
@@ -296,6 +296,9 @@ String gwSsid, gwPass;
 bool gwOnline = false, gwChecking = false, gwChecked = false, naptOn = false;
 String gwErr;
 String srvUrl, srvKey, srvOut, srvErr;   // online server
+volatile bool srvBusy = false;
+uint32_t srvStart = 0;
+int srvTries = 0;
 bool gwAuto = false;
 String defGwSsid, defGwPass;   // built-in router (private copy of the firmware)
 // Settings slot: a private copy of the firmware has "router\x1Fpassword\x1Fserver key\x1Fserver url" written here.
@@ -900,7 +903,9 @@ String statusJson(int u) {
   j += ",\"net\":{\"on\":" + String(gwOn ? 1 : 0) + ",\"ssid\":" + q(gwSsid) + ",\"up\":" + String(gwOn && WiFi.isConnected() ? 1 : 0) +
        ",\"ok\":" + String(gwOnline ? 1 : 0) + ",\"rssi\":" + String(gwOn && WiFi.isConnected() ? WiFi.RSSI() : 0) +
        ",\"ip\":" + q(gwOn && WiFi.isConnected() ? WiFi.localIP().toString() : String("")) + ",\"nat\":" + String(naptOn ? 1 : 0) +
-       ",\"err\":" + q(gwErr) + ",\"srv\":" + q(srvUrl) + ",\"srvok\":" + String(srvOk ? 1 : 0) + ",\"srverr\":" + q(srvErr) + "}";
+       ",\"err\":" + q(gwErr) + ",\"srv\":" + q(srvUrl) + ",\"srvok\":" + String(srvOk ? 1 : 0) + ",\"srverr\":" + q(srvErr) +
+       ",\"srvn\":" + String(srvTries) + ",\"srvbusy\":" + String(srvBusy ? (millis() - srvStart) / 1000 : 0) +
+       ",\"heap\":" + String(ESP.getFreeHeap() / 1024) + ",\"blk\":" + String(ESP.getMaxAllocHeap() / 1024) + "}";
   j += ",\"users\":" + usersJson();
   j += ",\"peers\":" + peersJson();
   j += ",\"temp\":" + String(temperatureRead(), 1);
@@ -1602,7 +1607,7 @@ void inetCommand(int u, const String &rest) {
 
 // ---------------- online server: the internet board reports every minute and runs the server's commands
 int srvUser = -1;
-volatile bool srvBusy = false, srvDone = false;
+volatile bool srvDone = false;
 String srvBody, srvResp;
 int srvCode = 0;
 uint32_t srvLast = 0, srvFastUntil = 0, srvScanAt = 0, srvSpreadAt = 0;
@@ -1613,9 +1618,10 @@ void srvTask(void *) {
   WiFiClient plain;
   String url = srvUrl + "/api/v1/c3/report";
   bool ok;
-  if (url.startsWith("https://")) { sec = new WiFiClientSecure(); sec->setInsecure(); ok = h.begin(*sec, url); }
+  if (url.startsWith("https://")) { sec = new WiFiClientSecure(); sec->setInsecure(); sec->setHandshakeTimeout(20); sec->setTimeout(20); ok = h.begin(*sec, url); }
   else ok = h.begin(plain, url);
   srvCode = -1; srvResp = "";
+  Serial.printf("[srv] report %d to %s (%u bytes)\n", srvTries, url.c_str(), (unsigned) srvBody.length());
   uint32_t heap0 = ESP.getFreeHeap() / 1024, blk0 = ESP.getMaxAllocHeap() / 1024;
   if (ok) {
     h.setConnectTimeout(12000);
@@ -1754,8 +1760,10 @@ void srvLoop() {
   }
   srvBody = body + "}";
   srvBusy = true;
+  srvStart = now;
+  srvTries++;
   radioBusyUntil = millis() + 20000;   // Bluetooth Long Range listening pauses: the radio is ours for the upload
-  if (xTaskCreate(srvTask, "srv", 10240, nullptr, 1, nullptr) != pdPASS) { srvBusy = false; srvBody = ""; }
+  if (xTaskCreate(srvTask, "srv", 16384, nullptr, 1, nullptr) != pdPASS) { srvBusy = false; srvBody = ""; srvErr = "no memory to start the report"; }
 }
 
 class JobStream : public Stream {
@@ -1778,7 +1786,7 @@ void webTask(void *) {
   WiFiClient plain;
   WiFiClientSecure *sec = nullptr;
   bool ok;
-  if (job.url.startsWith("https://")) { sec = new WiFiClientSecure(); sec->setInsecure(); ok = http.begin(*sec, job.url); }
+  if (job.url.startsWith("https://")) { sec = new WiFiClientSecure(); sec->setInsecure(); sec->setHandshakeTimeout(20); ok = http.begin(*sec, job.url); }
   else ok = http.begin(plain, job.url);
   if (!ok) job.err = "bad web address";
   else {
@@ -1865,7 +1873,7 @@ void jobStart(uint16_t rid, uint16_t from, int user, int link, const String &url
   job.status = 0; job.trunc = false; job.ctype = ""; job.err = ""; job.t0 = millis();
   job.state = 1;
   radioBusyUntil = millis() + 20000;
-  if (xTaskCreate(webTask, "web", 12288, nullptr, 1, nullptr) != pdPASS) { job.err = "no memory"; job.state = 3; }
+  if (xTaskCreate(webTask, "web", 16384, nullptr, 1, nullptr) != pdPASS) { job.err = "no memory"; job.state = 3; }
 }
 
 /** WEB <rid> <auto|en|lr|bt> <url> */
