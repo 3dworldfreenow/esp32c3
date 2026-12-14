@@ -184,7 +184,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.26"
+#define FW_VERSION "3.27"
 // Built-in defaults (the app can change all of them). A private build adds c3_private.h with
 // C3_DEF_GW_SSID / C3_DEF_GW_PASS (router to share) and C3_DEF_SKEY (online server key).
 #if __has_include("c3_private.h")
@@ -297,6 +297,10 @@ bool gwOnline = false, gwChecking = false, gwChecked = false, naptOn = false;
 String gwErr;
 String srvUrl, srvKey, srvOut, srvErr;   // online server
 bool gwAuto = false;
+String defGwSsid, defGwPass;   // built-in router (private copy of the firmware)
+// Settings slot: a private copy of the firmware has "router\x1Fpassword\x1Fserver key\x1Fserver url" written here.
+// Public builds leave it empty. The app can change everything anyway.
+volatile const char c3slot[224] = "C3SLOT1:";
 uint32_t gwAutoAt = 8000;
 bool srvOk = false;
 String placeName;   // name of a fixed board's place ("Roof", "Farm pump"), shared with every board and phone
@@ -472,6 +476,15 @@ uint16_t macId() {
   return id ? id : 1;
 }
 
+String slotField(int n) {
+  String all;
+  for (int i = 8; i < 224 && c3slot[i]; i++) all += (char) c3slot[i];
+  int start = 0;
+  for (int k = 0; k < n; k++) { int p = all.indexOf('\x1F', start); if (p < 0) return ""; start = p + 1; }
+  int e = all.indexOf('\x1F', start);
+  return e < 0 ? all.substring(start) : all.substring(start, e);
+}
+
 void loadSettings() {
   prefs.begin("c3", false);
   cfg.id     = prefs.getUShort("id", macId());
@@ -498,9 +511,12 @@ void loadSettings() {
   gwSsid = prefs.getString("gwssid", "");
   gwPass = prefs.getString("gwpass", "");
   if (!gwSsid.length()) gwOn = false;
-  srvUrl = prefs.isKey("srv") ? prefs.getString("srv", "") : String(C3_DEF_SRV);
-  srvKey = prefs.isKey("skey") ? prefs.getString("skey", "") : String(C3_DEF_SKEY);
-  gwAuto = !prefs.isKey("gw") && strlen(C3_DEF_GW_SSID) > 0;   // never set in the app: use the built-in router if this board sees it
+  String sS = slotField(0), sP = slotField(1), sK = slotField(2), sU = slotField(3);
+  defGwSsid = sS.length() ? sS : String(C3_DEF_GW_SSID);
+  defGwPass = sS.length() ? sP : String(C3_DEF_GW_PASS);
+  srvUrl = prefs.isKey("srv") ? prefs.getString("srv", "") : (sU.length() ? sU : String(C3_DEF_SRV));
+  srvKey = prefs.isKey("skey") ? prefs.getString("skey", "") : (sK.length() ? sK : String(C3_DEF_SKEY));
+  gwAuto = !prefs.isKey("gw") && defGwSsid.length() > 0;   // never set in the app: use the built-in router if this board sees it
   if (cfg.far) { cfg.wifiOn = false; cfg.link = 1; }   // runtime only: turning Far mode off brings the saved values back
   if (!cfg.ssid.length()) cfg.ssid = "C3-" + hexId(cfg.id);
   if (!cfg.name.length()) cfg.name = "C3-" + hexId(cfg.id);
@@ -1968,12 +1984,12 @@ void inetTask() {
   if (gwAuto && !gwOn && !fastOn && !spreadBusy && (int32_t) (now - gwAutoAt) > 0) {
     gwAutoAt = now + 600000;
     int ch = 0, best = -200, nn = WiFi.scanNetworks();
-    for (int i = 0; i < nn; i++) if (WiFi.SSID(i) == C3_DEF_GW_SSID && WiFi.RSSI(i) > best) { best = WiFi.RSSI(i); ch = WiFi.channel(i); }
+    for (int i = 0; i < nn; i++) if (WiFi.SSID(i) == defGwSsid && WiFi.RSSI(i) > best) { best = WiFi.RSSI(i); ch = WiFi.channel(i); }
     WiFi.scanDelete();
-    Serial.printf("[net] built-in router \"%s\": %s\n", C3_DEF_GW_SSID, ch ? ("seen, " + String(best) + " dBm").c_str() : "not seen");
+    Serial.printf("[net] built-in router \"%s\": %s\n", defGwSsid.c_str(), ch ? ("seen, " + String(best) + " dBm").c_str() : "not seen");
     if (ch && best > -85) {
       gwAuto = false;
-      gwOn = true; gwSsid = C3_DEF_GW_SSID; gwPass = C3_DEF_GW_PASS; gwErr = "";
+      gwOn = true; gwSsid = defGwSsid; gwPass = defGwPass; gwErr = "";
       prefs.putBool("gw", true); prefs.putString("gwssid", gwSsid); prefs.putString("gwpass", gwPass);
       if (ch != cfg.ch) { for (int i = 0; i < 3; i++) { sendNew('K', 0, "ch|" + String(ch)); delay(40); } cfg.ch = ch; prefs.putInt("ch", ch); }
       gwJoinAt = 0;
