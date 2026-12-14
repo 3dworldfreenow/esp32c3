@@ -184,7 +184,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.31"
+#define FW_VERSION "3.32"
 // Built-in defaults (the app can change all of them). A private build adds c3_private.h with
 // C3_DEF_GW_SSID / C3_DEF_GW_PASS (router to share) and C3_DEF_SKEY (online server key).
 #if __has_include("c3_private.h")
@@ -554,7 +554,7 @@ void sendUser(int u, const String &msg) {
   } else if (x.kind == 2 && x.tcp >= 0 && tcpCli[x.tcp].connected()) {
     tcpCli[x.tcp].print(msg);
   } else if (x.kind == 3) {   // online server: collected and sent with the next report
-    if (srvOut.length() + msg.length() < 6000 && !msg.startsWith("{\"t\":\"radar\"") && !msg.startsWith("{\"t\":\"fch\"")) srvOut += msg;
+    if (srvOut.length() + msg.length() < 2500 && !msg.startsWith("{\"t\":\"radar\"") && !msg.startsWith("{\"t\":\"fch\"")) srvOut += msg;
   }
 }
 
@@ -1651,11 +1651,19 @@ String srvBody, srvResp;
 int srvCode = 0;
 uint32_t srvLast = 0, srvFastUntil = 0, srvScanAt = 0, srvSpreadAt = 0;
 
-void srvTask(void *) {
+bool srvPlain = false;   // not enough memory for https: report over plain http
+
+String srvReportUrl() {
+  String u = srvUrl + "/api/v1/c3/report";
+  if (srvPlain && u.startsWith("https://")) u = "http://" + u.substring(8);
+  return u;
+}
+
+void srvWork() {
   HTTPClient h;
   WiFiClientSecure *sec = nullptr;
   WiFiClient plain;
-  String url = srvUrl + "/api/v1/c3/report";
+  String url = srvReportUrl();
   bool ok;
   if (url.startsWith("https://")) { sec = new WiFiClientSecure(); sec->setInsecure(); sec->setHandshakeTimeout(20); sec->setTimeout(20); ok = h.begin(*sec, url); }
   else ok = h.begin(plain, url);
@@ -1679,6 +1687,10 @@ void srvTask(void *) {
   if (sec) delete sec;
   srvBody = "";
   srvDone = true;
+}
+
+void srvTask(void *) {
+  srvWork();
   vTaskDelete(nullptr);
 }
 
@@ -1758,6 +1770,14 @@ void srvLoop() {
     radioBusyUntil = millis();
     nlog("[srv] report %d: %d in %lu ms - %s\n", srvTries, srvCode, (unsigned long) (now - srvStart), srvResp.substring(0, 120).c_str());
     srvErr = srvOk ? "" : (srvCode > 0 ? "server answered " + String(srvCode) : srvResp.substring(0, 150));
+    if (!srvOk && srvPlain && (srvCode == 301 || srvCode == 302 || srvCode == 307 || srvCode == 308))
+      srvErr = "server sends plain http to https - allow /api/v1/c3/ over http on the server (board has too little memory for https)";
+    // https failed with little memory: next time use plain http
+    if (!srvOk && !srvPlain && srvCode < 0 && srvUrl.startsWith("https://") && ESP.getMaxAllocHeap() < 45000) {
+      srvPlain = true;
+      srvErr += " - trying plain http next";
+      srvLast = 0;
+    }
     if (!srvOk) nlog("[srv] report failed: %s\n", srvErr.c_str());
     if (srvOk) {
       String cmds[8];
@@ -1803,7 +1823,17 @@ void srvLoop() {
   srvStart = now;
   srvTries++;
   radioBusyUntil = millis() + 20000;   // Bluetooth Long Range listening pauses: the radio is ours for the upload
-  if (xTaskCreate(srvTask, "srv", 16384, nullptr, 1, nullptr) != pdPASS) { srvBusy = false; srvBody = ""; srvErr = "no memory to start the report"; }
+  bool tls = srvReportUrl().startsWith("https://");
+  if (tls && ESP.getMaxAllocHeap() < 30000) {   // no room for https at all: go plain right away
+    srvPlain = true; tls = false;
+    nlog("[srv] only %u KB in one block - using plain http\n", (unsigned) (ESP.getMaxAllocHeap() / 1024));
+  }
+  if (xTaskCreate(srvTask, "srv", tls ? 9216 : 5120, nullptr, 1, nullptr) != pdPASS) {
+    nlog("[srv] no memory for a task (free %u KB, block %u KB) - sending from the main loop\n",
+         (unsigned) (ESP.getFreeHeap() / 1024), (unsigned) (ESP.getMaxAllocHeap() / 1024));
+    if (tls) { srvPlain = true; srvBusy = false; srvBody = ""; srvLast = 0; srvErr = "too little memory for https - trying plain http"; return; }
+    srvWork();   // plain http fits the main loop's stack
+  }
 }
 
 class JobStream : public Stream {
@@ -2074,7 +2104,19 @@ void inetTask() {
     }
     if (up) {
       if (WiFi.channel() != cfg.ch && WiFi.channel() >= 1 && WiFi.channel() <= 13) { cfg.ch = WiFi.channel(); prefs.putInt("ch", cfg.ch); }
-      if (!gwChecked && !gwChecking) { gwChecked = true; gwChecking = true; xTaskCreate(gwCheckTask, "netchk", 6144, nullptr, 1, nullptr); }
+      if (!gwChecked && !gwChecking) {
+        gwChecked = true; gwChecking = true;
+        if (xTaskCreate(gwCheckTask, "netchk", 4096, nullptr, 1, nullptr) != pdPASS) {   // no memory for a task: check right here
+          HTTPClient hc; WiFiClient cc;
+          hc.setConnectTimeout(4000); hc.setTimeout(4000);
+          int code = hc.begin(cc, "http://connectivitycheck.gstatic.com/generate_204") ? hc.GET() : -1;
+          hc.end();
+          gwOnline = code == 204 || code == 200;
+          gwErr = gwOnline ? "" : "internet check failed (" + String(code) + ")";
+          gwChecking = false;
+          nlog("[net] internet check (main loop): %d\n", code);
+        }
+      }
       if (now - gwLastHello > 10000) {
         gwLastHello = now;
         sendNew('G', 0, gwSsid + "|" + String(WiFi.channel()) + "|" + String(gwOnline ? 1 : 0) + "|" + String(WiFi.RSSI()));
