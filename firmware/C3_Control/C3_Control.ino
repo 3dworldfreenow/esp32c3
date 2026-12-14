@@ -25,6 +25,9 @@
  *   FILE <id|0> <fid> <i> <n> <data>   photo / voice / video in chunks (i=0: "type;name;bytes")
  *   RADAR on <id,id,..> <rate> | RADAR off | RADAR state     Wi-Fi radar (CSI motion sensing)
  *   SCAN  UNPAIR  RESTART
+ *   NET on <ssidhex> <passhex> | NET off | NET state   this board joins a router and shares the internet
+ *   WEB <rid> <auto|en|lr|bt> <url>   fetch a web page through the board that has internet
+ *   WEBRE <rid> <i,i,..>              ask again for lost parts
  */
 
 #include <WiFi.h>
@@ -34,6 +37,10 @@
 #include <esp_now.h>
 #include <esp_arduino_version.h>
 #include <Update.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <base64.h>
+#include <esp_netif.h>
 #include <vector>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
@@ -175,7 +182,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.23"
+#define FW_VERSION "3.24"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -265,6 +272,10 @@ uint32_t radioBusyUntil = 0;   // millis: until then Bluetooth Long Range listen
 // Board location: from the connected phone's GPS (LOC) or saved once for a fixed board (SET loc)
 float myLat = 0, myLon = 0;
 bool locFixed = false;
+bool gwOn = false;           // internet gateway: this board joins a router and shares it
+String gwSsid, gwPass;
+bool gwOnline = false, gwChecking = false, gwChecked = false, naptOn = false;
+String gwErr;
 String placeName;   // name of a fixed board's place ("Roof", "Farm pump"), shared with every board and phone
 // Aim mode: fast beacons so a Yagi can be pointed by watching the signal
 uint16_t aimWatch = 0;
@@ -326,6 +337,10 @@ struct Peer {
   int btRssi = 0;
   bool hasMac = false;
   String via = "lost";
+  uint32_t gwSeen = 0;     // it shares internet (gateway hello)
+  bool gwOk = false;
+  int gwCh = 0;
+  String gwSsid;
 };
 #define MAX_PEERS 16
 Peer peers[MAX_PEERS];
@@ -380,6 +395,9 @@ volatile bool btScanOn = false, btAdvOn = false;
 volatile uint32_t btAdvFix = 0;
 char btErr[48] = "";
 void radarApply(const String &body);
+void inetOnFrame(char type, uint16_t src, const String &body, int hops);
+void inetTask();
+void inetStartWifi();
 String radarJson(const String &body);
 uint16_t phyConn = 0xFFFF;
 uint32_t phyAt = 0;
@@ -453,6 +471,10 @@ void loadSettings() {
   myLat = prefs.getFloat("lat", 0); myLon = prefs.getFloat("lon", 0);
   locFixed = myLat != 0 || myLon != 0;
   placeName = prefs.getString("pname", "");
+  gwOn = prefs.getBool("gw", false);
+  gwSsid = prefs.getString("gwssid", "");
+  gwPass = prefs.getString("gwpass", "");
+  if (!gwSsid.length()) gwOn = false;
   if (cfg.far) { cfg.wifiOn = false; cfg.link = 1; }   // runtime only: turning Far mode off brings the saved values back
   if (!cfg.ssid.length()) cfg.ssid = "C3-" + hexId(cfg.id);
   if (!cfg.name.length()) cfg.name = "C3-" + hexId(cfg.id);
@@ -588,7 +610,8 @@ String peersJson() {
          ",\"lk\":[" + lkJson(p) + "]" +
          ((p.lat != 0 || p.lon != 0) ? ",\"la\":" + String(p.lat, 5) + ",\"lo\":" + String(p.lon, 5) : String("")) +
          (p.pname.length() ? ",\"pn\":" + q(p.pname) : String("")) +
-         (p.fw.length() ? ",\"fw\":" + q(p.fw) : String("")) + "}";
+         (p.fw.length() ? ",\"fw\":" + q(p.fw) : String("")) +
+         (p.gwSeen && millis() - p.gwSeen < 35000 ? ",\"gw\":1,\"gwok\":" + String(p.gwOk ? 1 : 0) + ",\"gws\":" + q(p.gwSsid) : String("")) + "}";
   }
   return j + "]";
 }
@@ -825,6 +848,10 @@ String statusJson(int u) {
   j += ",\"bo\":" + String(brownoutFallback ? 1 : 0) + ",\"rst\":\"" + String(resetWhy()) + "\"";
   j += ",\"relayed\":" + String(relayed) + ",\"rejected\":" + String(rejected);
   j += ",\"ens\":" + String(enSent) + ",\"enf\":" + String(enFail) + ",\"enh\":" + String(enHeard);
+  j += ",\"net\":{\"on\":" + String(gwOn ? 1 : 0) + ",\"ssid\":" + q(gwSsid) + ",\"up\":" + String(gwOn && WiFi.isConnected() ? 1 : 0) +
+       ",\"ok\":" + String(gwOnline ? 1 : 0) + ",\"rssi\":" + String(gwOn && WiFi.isConnected() ? WiFi.RSSI() : 0) +
+       ",\"ip\":" + q(gwOn && WiFi.isConnected() ? WiFi.localIP().toString() : String("")) + ",\"nat\":" + String(naptOn ? 1 : 0) +
+       ",\"err\":" + q(gwErr) + "}";
   j += ",\"users\":" + usersJson();
   j += ",\"peers\":" + peersJson();
   j += ",\"temp\":" + String(temperatureRead(), 1);
@@ -1094,6 +1121,8 @@ void processRaw(const uint8_t *data, int len, const char *via, int rssi, IPAddre
     } else if (f.type == 'Y' && f.dst == cfg.id) {   // radar report for the board that started it
       String j = radarJson(f.body);
       if (j.length()) toAll(j);
+    } else if (f.type == 'G' || f.type == 'K' || ((f.type == 'W' || f.type == 'V') && f.dst == cfg.id)) {
+      inetOnFrame(f.type, f.src, f.body, hops);   // internet: gateway hello, channel move, web request / answer
     } else if (f.type == 'R' && f.dst == cfg.id) {   // reply: mid|json
       String b[2];
       splitBar(f.body, b, 2);
@@ -1392,6 +1421,422 @@ String unhex(const String &h) {
   return o;
 }
 
+// ======================================================================
+//  Internet gateway
+//   One board joins a router (NET on). Then:
+//   - phones on THAT board's hotspot get the whole internet (NAT), like a normal Wi-Fi
+//   - phones on any other board fetch web pages through the board network
+//     (ESP-NOW / ESP-NOW LR / Bluetooth LR) inside the app: WEB / WEBRE
+//   Frames: G gateway hello "ssid|ch|ok|rssi" · K channel move "ch|X"
+//           W request "rid|q|i|n|link|part" or resend "rid|r|i,i,.." · V answer "rid|m|..", "rid|d|i|b64", "rid|e|msg"
+// ======================================================================
+uint32_t gwLastHello = 0, gwJoinAt = 0;
+int deferredCh = 0;
+uint32_t deferredChAt = 0;
+
+#define WEB_CHUNK 120
+#define WEB_MAX 49152
+#define WEB_BITS (WEB_MAX / WEB_CHUNK / 8 + 2)
+struct WebJob {
+  volatile int state = 0;        // 0 free, 4 collecting the request, 1 fetching, 2 sending, 3 failed
+  uint16_t rid = 0, from = 0;    // from: board that asked (0 = a phone on this board)
+  int user = -1, link = 0;       // link 0 auto 1 BT LR 2 ESP-NOW 3 ESP-NOW LR
+  String url, parts[4];
+  int reqN = 0, reqGot = 0;
+  uint8_t *buf = nullptr;
+  size_t len = 0, cap = 0;
+  int status = 0, n = 0, next = 0;
+  bool trunc = false, metaSent = false;
+  String ctype, err;
+  uint8_t want[WEB_BITS];
+  uint32_t lastSend = 0, doneAt = 0, t0 = 0;
+};
+WebJob job;
+
+struct WebWait { uint16_t rid = 0; int user = -1; uint16_t gw = 0; int link = 0; uint32_t t = 0; };
+WebWait webWait[4];
+
+String webJ(uint16_t rid, const String &rest) { return "{\"t\":\"web\",\"rid\":" + String(rid) + "," + rest + "}\n"; }
+
+void naptSet(bool on) {
+  naptOn = on;
+  esp_netif_t *ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+  if (!ap) return;
+  esp_err_t e = on ? esp_netif_napt_enable(ap) : esp_netif_napt_disable(ap);
+  Serial.printf("[net] sharing internet on our hotspot: %s (%s)\n", on ? "on" : "off", esp_err_to_name(e));
+}
+
+/** called at the end of startWifi: hand out a real DNS server to phones, rejoin the router */
+void inetStartWifi() {
+  esp_netif_t *ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+  if (ap) {
+    esp_netif_dns_info_t d = {};
+    d.ip.type = ESP_IPADDR_TYPE_V4;
+    d.ip.u_addr.ip4.addr = ESP_IP4TOADDR(8, 8, 8, 8);
+    esp_netif_dhcps_stop(ap);
+    esp_netif_set_dns_info(ap, ESP_NETIF_DNS_MAIN, &d);
+    uint8_t opt = 1;
+    esp_netif_dhcps_option(ap, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER, &opt, sizeof(opt));
+    esp_netif_dhcps_start(ap);
+  }
+  naptOn = false;
+  gwOnline = false; gwChecked = false;
+  gwJoinAt = 0;   // inetTask joins the router
+}
+
+void gwCheckTask(void *) {
+  HTTPClient h;
+  WiFiClient c;
+  bool ok = false;
+  if (h.begin(c, "http://connectivitycheck.gstatic.com/generate_204")) {
+    h.setTimeout(8000);
+    int code = h.GET();
+    ok = code == 204 || code == 200;
+    gwErr = ok ? "" : (code > 0 ? "router answered " + String(code) + " (login page?)" : "router has no internet (" + h.errorToString(code) + ")");
+    h.end();
+  }
+  gwOnline = ok;
+  gwChecking = false;
+  Serial.printf("[net] internet check: %s\n", ok ? "OK" : gwErr.c_str());
+  vTaskDelete(nullptr);
+}
+
+String netJson() {
+  return "{\"t\":\"net\",\"on\":" + String(gwOn ? 1 : 0) + ",\"ssid\":" + q(gwSsid) + ",\"up\":" + String(gwOn && WiFi.isConnected() ? 1 : 0) +
+         ",\"ok\":" + String(gwOnline ? 1 : 0) + ",\"ch\":" + String(cfg.ch) + ",\"err\":" + q(gwErr) + "}\n";
+}
+
+void inetCommand(int u, const String &rest) {
+  String a = rest, b = "", c = "";
+  int s1 = rest.indexOf(' ');
+  if (s1 > 0) { a = rest.substring(0, s1); b = rest.substring(s1 + 1); }
+  int s2 = b.indexOf(' ');
+  if (s2 > 0) { c = b.substring(s2 + 1); b = b.substring(0, s2); }
+  if (a == "on") {
+    if (!cfg.wifiOn) { sendUser(u, err("turn Wi-Fi on first (Far mode off)")); return; }
+    String ss = unhex(b), pw = unhex(c);
+    if (!ss.length()) { sendUser(u, err("use: NET on <ssidhex> <passhex>")); return; }
+    if (radarOn) radarStop();
+    int ch = 0, nn = WiFi.scanNetworks();
+    for (int i = 0; i < nn; i++) if (WiFi.SSID(i) == ss) { ch = WiFi.channel(i); break; }
+    WiFi.scanDelete();
+    if (!ch) { sendUser(u, err("\"" + ss + "\" not found by this board - is it 2.4 GHz and near?")); return; }
+    if (ch != cfg.ch) {   // every board moves to the router's channel, so ESP-NOW keeps working
+      for (int i = 0; i < 3; i++) { sendNew('K', 0, "ch|" + String(ch)); delay(40); }
+      cfg.ch = ch; prefs.putInt("ch", ch);
+      sendUser(u, info("all boards move to channel " + String(ch) + " (the router's channel)"));
+    }
+    gwOn = true; gwSsid = ss; gwPass = pw; gwErr = "";
+    prefs.putBool("gw", true); prefs.putString("gwssid", ss); prefs.putString("gwpass", pw);
+    nearTarget = 0;
+    WiFi.disconnect(false, false);
+    gwJoinAt = 0; gwOnline = false; gwChecked = false;
+    sendUser(u, netJson());
+  } else if (a == "off") {
+    gwOn = false; gwOnline = false; gwErr = "";
+    prefs.putBool("gw", false);
+    WiFi.disconnect(false, false);
+    if (naptOn) naptSet(false);
+    sendUser(u, netJson());
+  } else sendUser(u, netJson());
+}
+
+class JobStream : public Stream {
+ public:
+  size_t write(uint8_t c) override { return write(&c, 1); }
+  size_t write(const uint8_t *b, size_t n) override {
+    size_t room = job.cap - job.len, k = n < room ? n : room;
+    if (k) { memcpy(job.buf + job.len, b, k); job.len += k; }
+    if (k < n) job.trunc = true;
+    return k;
+  }
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+  void flush() override { }
+};
+
+void webTask(void *) {
+  HTTPClient http;
+  WiFiClient plain;
+  WiFiClientSecure *sec = nullptr;
+  bool ok;
+  if (job.url.startsWith("https://")) { sec = new WiFiClientSecure(); sec->setInsecure(); ok = http.begin(*sec, job.url); }
+  else ok = http.begin(plain, job.url);
+  if (!ok) job.err = "bad web address";
+  else {
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    http.setTimeout(12000);
+    http.setUserAgent("C3Control/" FW_VERSION);
+    const char *hk[] = {"Content-Type"};
+    http.collectHeaders(hk, 1);
+    int code = http.GET();
+    if (code <= 0) job.err = "fetch failed: " + http.errorToString(code);
+    else {
+      job.status = code;
+      job.ctype = http.header("Content-Type").substring(0, 40);
+      int clen = http.getSize();
+      size_t cap = (clen >= 0 && clen < WEB_MAX) ? (size_t) clen : (size_t) WEB_MAX;
+      size_t room = ESP.getMaxAllocHeap();
+      room = room > 24576 ? room - 16384 : 4096;
+      if (cap > room) cap = room;
+      job.buf = (uint8_t *) malloc(cap ? cap : 1);
+      job.cap = job.buf ? cap : 0;
+      if (cap) {
+        JobStream js;
+        int r = http.writeToStream(&js);
+        if (r < 0 && !job.trunc && job.len == 0) job.err = "read failed: " + http.errorToString(r);
+      }
+    }
+    http.end();
+  }
+  if (sec) delete sec;
+  job.n = (job.len + WEB_CHUNK - 1) / WEB_CHUNK;
+  memset(job.want, 0, sizeof(job.want));
+  for (int i = 0; i < job.n; i++) job.want[i >> 3] |= 1 << (i & 7);
+  job.next = 0; job.metaSent = false; job.doneAt = 0;
+  Serial.printf("[net] fetched %s: %d, %u bytes in %lu ms%s\n", job.url.c_str(), job.status, (unsigned) job.len,
+                (unsigned long) (millis() - job.t0), job.err.length() ? (" - " + job.err).c_str() : "");
+  job.state = job.err.length() ? 3 : 2;
+  vTaskDelete(nullptr);
+}
+
+void jobFree() {
+  if (job.buf) free(job.buf);
+  job.buf = nullptr; job.len = job.cap = 0;
+  job.state = 0;
+}
+
+bool jobBusy() {
+  if (job.state == 1) return true;
+  if (job.state == 4) return millis() - job.t0 < 5000;
+  if (job.state == 2) {   // finished sending and nobody asked again for a while -> free
+    bool left = false;
+    for (int i = 0; i < WEB_BITS; i++) if (job.want[i]) left = true;
+    return left || millis() - job.lastSend < 3000;
+  }
+  return false;
+}
+
+void sendV(uint16_t dst, int link, const String &body) {
+  Frame f;
+  f.type = 'V'; f.src = cfg.id; f.dst = dst; f.mid = ++msgCounter; f.ttl = MAX_TTL; f.path = hexId(cfg.id); f.body = body;
+  markSeen(cfg.id, f.mid);
+  forceLink = link; radioSend(f); forceLink = 0;
+}
+
+void sendW(uint16_t dst, int link, const String &body) {
+  Frame f;
+  f.type = 'W'; f.src = cfg.id; f.dst = dst; f.mid = ++msgCounter; f.ttl = MAX_TTL; f.path = hexId(cfg.id); f.body = body;
+  markSeen(cfg.id, f.mid);
+  forceLink = link; radioSend(f); forceLink = 0;
+}
+
+void jobStart(uint16_t rid, uint16_t from, int user, int link, const String &url) {
+  if (jobBusy()) {
+    String m = "the internet board is busy with another page - try again in a moment";
+    if (from) sendV(from, link, String(rid) + "|e|" + m); else sendUser(user, webJ(rid, "\"err\":" + q(m)));
+    return;
+  }
+  jobFree();
+  if (!gwOn || !WiFi.isConnected()) {
+    String m = "this board lost its internet router";
+    if (from) sendV(from, link, String(rid) + "|e|" + m); else sendUser(user, webJ(rid, "\"err\":" + q(m)));
+    return;
+  }
+  job.rid = rid; job.from = from; job.user = user; job.link = link; job.url = url;
+  job.status = 0; job.trunc = false; job.ctype = ""; job.err = ""; job.t0 = millis();
+  job.state = 1;
+  if (xTaskCreate(webTask, "web", 12288, nullptr, 1, nullptr) != pdPASS) { job.err = "no memory"; job.state = 3; }
+}
+
+/** WEB <rid> <auto|en|lr|bt> <url> */
+void webCommand(int u, const String &rest) {
+  int s1 = rest.indexOf(' '), s2 = s1 > 0 ? rest.indexOf(' ', s1 + 1) : -1;
+  if (s1 < 0 || s2 < 0) { sendUser(u, err("use: WEB <rid> <auto|en|lr|bt> <url>")); return; }
+  uint16_t rid = rest.substring(0, s1).toInt();
+  String code = rest.substring(s1 + 1, s2), url = rest.substring(s2 + 1);
+  int lk = code == "auto" ? 0 : linkFromCode(code);
+  if (lk == 4) lk = 0;
+  if (!url.startsWith("http://") && !url.startsWith("https://")) url = "http://" + url;
+  if (gwOn && WiFi.isConnected()) {   // this board has the internet itself
+    sendUser(u, webJ(rid, "\"st\":\"fetch\",\"gw\":" + q(hexId(cfg.id)) + ",\"hops\":0"));
+    jobStart(rid, 0, u, 0, url);
+    return;
+  }
+  Peer *g = nullptr;
+  for (auto &p : peers) {
+    if (!p.id || !p.gwSeen || millis() - p.gwSeen > 35000) continue;
+    if (!g || (p.gwOk && !g->gwOk) || (p.gwOk == g->gwOk && p.hops < g->hops)) g = &p;
+  }
+  if (!g) { sendUser(u, webJ(rid, "\"err\":\"no board has internet - open 🌐 Internet and connect one board to a router\"")); return; }
+  int slot = 0;
+  for (int i = 0; i < 4; i++) if (webWait[i].t < webWait[slot].t) slot = i;
+  webWait[slot] = {rid, u, g->id, lk, millis()};
+  int n = (url.length() + 149) / 150;
+  if (n > 4) { sendUser(u, webJ(rid, "\"err\":\"web address too long\"")); return; }
+  for (int i = 0; i < n; i++) sendW(g->id, lk, String(rid) + "|q|" + String(i) + "|" + String(n) + "|" + String(lk) + "|" + url.substring(i * 150, min((int) url.length(), (i + 1) * 150)));
+  sendUser(u, webJ(rid, "\"st\":\"sent\",\"gw\":" + q(hexId(g->id)) + ",\"hops\":" + String(g->hops)));
+}
+
+void markWant(const String &list) {
+  int start = 0;
+  while (start < (int) list.length()) {
+    int c = list.indexOf(',', start);
+    String s = c < 0 ? list.substring(start) : list.substring(start, c);
+    start = c < 0 ? list.length() : c + 1;
+    int i = s.toInt();
+    if (s == "m" || i < 0) job.metaSent = false;
+    else if (s.length() && i < job.n) job.want[i >> 3] |= 1 << (i & 7);
+  }
+  job.doneAt = 0; job.next = 0;
+}
+
+/** WEBRE <rid> <i,i,..|m> */
+void webResend(int u, const String &rest) {
+  int s1 = rest.indexOf(' ');
+  if (s1 < 0) return;
+  uint16_t rid = rest.substring(0, s1).toInt();
+  String list = rest.substring(s1 + 1);
+  if (job.from == 0 && job.rid == rid && job.state == 2) { markWant(list); return; }
+  for (auto &w : webWait) if (w.rid == rid && w.gw) { sendW(w.gw, w.link, String(rid) + "|r|" + list); w.t = millis(); return; }
+}
+
+void inetOnFrame(char type, uint16_t src, const String &body, int hops) {
+  Peer *p = findPeer(src, false);
+  if (type == 'G') {   // gateway hello: ssid|ch|ok|rssi
+    String b[4];
+    if (splitBar(body, b, 4) < 3 || !p) return;
+    p->gwSeen = millis(); p->gwSsid = b[0]; p->gwCh = b[1].toInt(); p->gwOk = b[2] == "1";
+    if (!gwOn && !fastOn && !spreadBusy && p->gwCh >= 1 && p->gwCh <= 13 && p->gwCh != cfg.ch && !deferredCh) {
+      deferredCh = p->gwCh; deferredChAt = millis();   // follow the internet board's channel
+    }
+    return;
+  }
+  if (type == 'K') {   // ch|X
+    String b[2];
+    if (splitBar(body, b, 2) == 2 && b[0] == "ch") {
+      int ch = b[1].toInt();
+      if (!gwOn && !fastOn && ch >= 1 && ch <= 13 && ch != cfg.ch) { deferredCh = ch; deferredChAt = millis(); }
+    }
+    return;
+  }
+  if (type == 'W') {
+    String b[6];
+    int nb = splitBar(body, b, 6);
+    uint16_t rid = b[0].toInt();
+    if (nb >= 3 && b[1] == "r") {
+      if (job.from == src && job.rid == rid && job.state == 2) markWant(b[2]);
+      return;
+    }
+    if (nb < 6 || b[1] != "q") return;
+    int i = b[2].toInt(), n = b[3].toInt(), lk = b[4].toInt();
+    if (n < 1 || n > 4 || i < 0 || i >= n) return;
+    if (!(job.state == 4 && job.from == src && job.rid == rid)) {
+      if (jobBusy()) { sendV(src, lk, String(rid) + "|e|the internet board is busy - try again in a moment"); return; }
+      jobFree();
+      job.state = 4; job.from = src; job.rid = rid; job.reqN = n; job.reqGot = 0; job.t0 = millis();
+      for (auto &s : job.parts) s = "";
+    }
+    if (!job.parts[i].length()) { job.parts[i] = b[5]; job.reqGot++; }
+    if (job.reqGot >= job.reqN) {
+      String url;
+      for (int k = 0; k < job.reqN; k++) url += job.parts[k];
+      job.state = 0;
+      jobStart(rid, src, -1, lk, url);
+    }
+    return;
+  }
+  if (type == 'V') {   // answer for a phone on this board
+    String b[4];
+    int nb = splitBar(body, b, 4);
+    uint16_t rid = b[0].toInt();
+    WebWait *w = nullptr;
+    for (auto &x : webWait) if (x.rid == rid && x.gw == src) w = &x;
+    if (!w || nb < 3) return;
+    w->t = millis();
+    if (b[1] == "d" && nb == 4) sendUser(w->user, webJ(rid, "\"i\":" + b[2] + ",\"d\":" + q(b[3])));
+    else if (b[1] == "m") {   // rid|m|status|len,n,trunc,ctype
+      String m[4];
+      splitBar(nb == 4 ? b[3] : String(""), m, 4);
+      sendUser(w->user, webJ(rid, "\"m\":1,\"st\":" + b[2] + ",\"len\":" + m[0] + ",\"n\":" + m[1] + ",\"tr\":" + (m[2].length() ? m[2] : String("0")) +
+                                  ",\"ct\":" + q(m[3]) + ",\"gw\":" + q(hexId(src)) + ",\"hops\":" + String(hops)));
+    }
+    else if (b[1] == "e") sendUser(w->user, webJ(rid, "\"err\":" + q(nb == 4 ? b[2] + "|" + b[3] : b[2])));
+  }
+}
+
+void inetTask() {
+  uint32_t now = millis();
+  bool up = WiFi.isConnected() && WiFi.localIP() != IPAddress();
+  if (up != naptOn) naptSet(up);   // share whatever upstream we have with phones on our hotspot
+
+  if (gwOn && !fastOn && !spreadBusy) {
+    if (!WiFi.isConnected() && (gwJoinAt == 0 || now - gwJoinAt > 20000)) {
+      gwJoinAt = now;
+      gwOnline = false; gwChecked = false;
+      nearTarget = 0;
+      // a real router: allow fast 802.11n on the router side
+      esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N | WIFI_PROTOCOL_LR);
+      WiFi.disconnect(false, false);
+      WiFi.begin(gwSsid.c_str(), gwPass.length() >= 8 ? gwPass.c_str() : nullptr);
+      Serial.printf("[net] joining router \"%s\"\n", gwSsid.c_str());
+    }
+    if (up) {
+      if (WiFi.channel() != cfg.ch && WiFi.channel() >= 1 && WiFi.channel() <= 13) { cfg.ch = WiFi.channel(); prefs.putInt("ch", cfg.ch); }
+      if (!gwChecked && !gwChecking) { gwChecked = true; gwChecking = true; xTaskCreate(gwCheckTask, "netchk", 6144, nullptr, 1, nullptr); }
+      if (now - gwLastHello > 10000) {
+        gwLastHello = now;
+        sendNew('G', 0, gwSsid + "|" + String(WiFi.channel()) + "|" + String(gwOnline ? 1 : 0) + "|" + String(WiFi.RSSI()));
+      }
+    }
+  }
+
+  // web answer: send meta + parts at a pace the link can carry
+  if (job.state == 3) {
+    if (job.from) sendV(job.from, job.link, String(job.rid) + "|e|" + job.err);
+    else sendUser(job.user, webJ(job.rid, "\"err\":" + q(job.err)));
+    jobFree();
+  } else if (job.state == 2) {
+    uint32_t gap = job.from == 0 ? (job.user >= 0 && users[job.user].kind == 2 ? 2 : 14)
+                 : job.link == 1 ? 45 : job.link == 3 ? 20 : 10;
+    if (now - job.lastSend >= gap) {
+      job.lastSend = now;
+      if (!job.metaSent) {
+        job.metaSent = true;
+        if (job.from) sendV(job.from, job.link, String(job.rid) + "|m|" + String(job.status) + "|" + String(job.len) + "|" + String(job.n) + "|" +
+                                            String(job.trunc ? 1 : 0) + "|" + job.ctype);
+        else sendUser(job.user, webJ(job.rid, "\"m\":1,\"st\":" + String(job.status) + ",\"len\":" + String(job.len) + ",\"n\":" + String(job.n) +
+                                               ",\"tr\":" + String(job.trunc ? 1 : 0) + ",\"ct\":" + q(job.ctype) + ",\"gw\":" + q(hexId(cfg.id)) + ",\"hops\":0"));
+      } else {
+        int i = -1;
+        for (int k = 0; k < job.n; k++) {
+          int c = (job.next + k) % job.n;
+          if (job.want[c >> 3] & (1 << (c & 7))) { i = c; break; }
+        }
+        if (i >= 0) {
+          job.want[i >> 3] &= ~(1 << (i & 7));
+          job.next = i + 1;
+          size_t off = (size_t) i * WEB_CHUNK, n = min((size_t) WEB_CHUNK, job.len - off);
+          String d = base64::encode(job.buf + off, n);
+          if (job.from) sendV(job.from, job.link, String(job.rid) + "|d|" + String(i) + "|" + d);
+          else sendUser(job.user, webJ(job.rid, "\"i\":" + String(i) + ",\"d\":" + q(d)));
+        } else if (!job.doneAt) job.doneAt = now;
+        else if (now - job.doneAt > 60000) jobFree();   // keep for resends a minute
+      }
+    }
+  }
+
+  if (deferredCh && now - deferredChAt > 3000) {
+    int ch = deferredCh;
+    deferredCh = 0;
+    if (!gwOn && !fastOn && ch != cfg.ch) {
+      Serial.printf("[net] moving to channel %d (the internet board's router)\n", ch);
+      applySetting("ch", String(ch));
+    }
+  }
+}
+
 void radarApply(const String &body) {
   String b[8];
   int n = splitBar(body, b, 8);
@@ -1655,12 +2100,12 @@ void linkTask() {
   }
 
   // connected to something we did not choose (an old saved router)? leave it - it drags our channel away
-  if (WiFi.isConnected() && !nearTarget) {
+  if (!gwOn && WiFi.isConnected() && !nearTarget) {
     Serial.printf("[radio] leaving unknown network %s (ch %d)\n", WiFi.SSID().c_str(), WiFi.channel());
     WiFi.disconnect(false, true);
   }
   // hotspot drifted off our channel while not linked to a board -> restart it on the right channel
-  if (!WiFi.isConnected() && !nearTarget) {
+  if (!gwOn && !WiFi.isConnected() && !nearTarget) {
     uint8_t ch = 0; wifi_second_chan_t sc;
     if (esp_wifi_get_channel(&ch, &sc) == ESP_OK && ch && ch != cfg.ch) {
       Serial.printf("[radio] channel %u -> back to %d\n", ch, cfg.ch);
@@ -1668,8 +2113,9 @@ void linkTask() {
     }
   }
 
-  // near: the board with the higher ID joins the lower ID's hotspot
-  if (WiFi.isConnected()) {
+  // near: the board with the higher ID joins the lower ID's hotspot (not while we use a router for internet)
+  if (gwOn) { }
+  else if (WiFi.isConnected()) {
     if (WiFi.RSSI() < FAR_RSSI) {
       WiFi.disconnect();
       Peer *p = findPeer(nearTarget, false);
@@ -1758,6 +2204,7 @@ void startWifi() {
   udp.begin(LINK_PORT);
   tcpSrv.begin();
   tcpSrv.setNoDelay(true);
+  inetStartWifi();
 }
 
 String wifiScanJson() {
@@ -1958,6 +2405,9 @@ void handleCommand(int u, String line) {
     String v = sendProbe(lk, dst, 'p');
     if (v == "off") sendUser(u, "{\"t\":\"lping\",\"id\":" + q(id) + ",\"link\":\"" + code + "\",\"ms\":-1,\"err\":\"link off\"}\n");
   }
+  else if (cmd == "NET") inetCommand(u, rest);
+  else if (cmd == "WEB") webCommand(u, rest);
+  else if (cmd == "WEBRE") webResend(u, rest);
   else if (cmd == "SCAN") sendUser(u, wifiScanJson());
   else if (cmd == "UNPAIR") { sendUser(u, info("all Bluetooth pairings removed")); delay(200); bleDeleteBonds(); }
   else if (cmd == "RESTART") { toAll(info("board restarting")); delay(500); ESP.restart(); }
@@ -2626,6 +3076,7 @@ void loop() {
       n = udp.parsePacket();
     }
     radarTask();
+    inetTask();
   }
 
   // other boards - also when Wi-Fi is off (Far mode uses Bluetooth Long Range only)

@@ -177,6 +177,7 @@ public class MainActivity extends Activity {
     final RadarPage radar = new RadarPage(this);
     final SpeedTest speed = new SpeedTest(this);
     final FwUpdate fw = new FwUpdate(this);
+    final Internet inet = new Internet(this);
     final TextView[] navItems = new TextView[6];
     TextView tTitle, tState, tNet, tPhone, tLink, tLog;
     Button bConnect, bTo, bMon, bMic;
@@ -288,6 +289,13 @@ public class MainActivity extends Activity {
         bSpeed.setPadding(dp(12), dp(6), dp(12), dp(6));
         bSpeed.setBackground(round(ORANGE, 16));
         bSpeed.setOnClickListener(v -> speed.open());
+        TextView bNet = text("🌐 Net", 13, true, Color.BLACK);
+        bNet.setPadding(dp(12), dp(6), dp(12), dp(6));
+        bNet.setBackground(round(GREEN, 16));
+        bNet.setOnClickListener(v -> inet.open());
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(-2, -2);
+        nlp.rightMargin = dp(8);
+        titleRow.addView(bNet, nlp);
         titleRow.addView(bSpeed);
         head.addView(titleRow);
         tState = text("● Not connected", 13, false, ORANGE);
@@ -2226,7 +2234,7 @@ public class MainActivity extends Activity {
         if (fw.busy && tcpUp) return;   // firmware bytes are on the Wi-Fi link right now
         final String c = cmd;
         boolean quiet = c.equals("GET") || c.startsWith("LOC ") || c.startsWith("AIM ") || c.startsWith("SPEED ")
-                || (speed.active() && c.startsWith("RCMD ")) || (c.startsWith("FILE ") && !c.matches("^FILE \\S+ \\S+ 0 .*"));
+                || c.startsWith("WEBRE ") || (speed.active() && c.startsWith("RCMD ")) || (c.startsWith("FILE ") && !c.matches("^FILE \\S+ \\S+ 0 .*"));
         if (!quiet) log("> " + c.replaceAll("^(RCMD \\S+ )\\S+", "$1****") + "   [phone → board by " + (tcpUp ? "Wi-Fi" : "Bluetooth") + "]");
         if (tcpUp) {
             io.execute(() -> { tcpWrite(c); if (onSent != null) ui.post(onSent); });
@@ -2412,7 +2420,10 @@ public class MainActivity extends Activity {
                 case "st": showStatus(o); radar.updateBoards(o); break;
                 case "radar": radar.onData(o); break;
                 case "rstate": radar.onState(o); break;
+                case "web": inet.onWeb(o); break;
+                case "net": inet.onNet(o); break;
                 case "scan":
+                    if (inet.onScan(o)) break;
                     if (radar.fast != null && radar.fast.onScan(o)) break;
                     showScan(o);
                     break;
@@ -2543,6 +2554,7 @@ public class MainActivity extends Activity {
                 + (us != null ? us.length() : 0) + " phones");
         renderBoards();
         fw.showInfo();
+        inet.showState();
         if (pages[5] != null && pages[5].getVisibility() == View.VISIBLE) renderMap();
 
         String k = String.valueOf(o.optLong("key", 8989));
