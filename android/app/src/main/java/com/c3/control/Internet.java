@@ -104,6 +104,13 @@ class Internet {
                     a.confirm("Stop sharing internet on this board?", () -> { a.send("NET off"); a.send("GET"); });
                 })));
 
+        root.addView(a.row(
+                a.pill("📜 Board log", MainActivity.CARD2, MainActivity.TXT, v -> {
+                    if (!a.connected()) { a.toast("Connect to a board first"); return; }
+                    a.send("LOG");
+                }),
+                a.pill("↻ Refresh", MainActivity.CARD2, MainActivity.TXT, v -> { if (a.connected()) a.send("GET"); })));
+
         root.addView(title("2 · This phone uses the internet by"));
         RadioGroup rg = new RadioGroup(a);
         String cur = via();
@@ -253,6 +260,29 @@ class Internet {
             if (wifiTip != null && st != null && wifiTip.equals(st.optString("ssid")) && a.tcpUp) b.append("\n✓ This phone is on it now.");
         }
         tState.setText(b.toString());
+    }
+
+    /** LOG reply: the board's recent internet / server messages */
+    void onLog(JSONObject o) {
+        String text = o.optString("text").replace("¶", "\n").trim();
+        String head = "Board " + o.optString("id") + " · fw " + o.optString("fw") + " · up " + o.optInt("up") / 60 + " min · memory "
+                + o.optInt("heap") + " KB (largest block " + o.optInt("blk") + " KB)\n\n";
+        TextView tv = a.text(head + (text.isEmpty() ? "(nothing logged yet)" : text), 11, false, MainActivity.TXT);
+        tv.setTypeface(android.graphics.Typeface.MONOSPACE);
+        tv.setTextIsSelectable(true);
+        tv.setPadding(a.dp(14), a.dp(10), a.dp(14), a.dp(10));
+        ScrollView sv = new ScrollView(a);
+        sv.addView(tv);
+        sv.post(() -> sv.fullScroll(android.view.View.FOCUS_DOWN));
+        final String all = head + text;
+        new android.app.AlertDialog.Builder(a).setTitle("📜 Board log").setView(sv)
+                .setPositiveButton("Copy", (x, i) -> {
+                    android.content.ClipboardManager cm = (android.content.ClipboardManager) a.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("board log", all));
+                    a.toast("Log copied - paste it to Claude");
+                })
+                .setNeutralButton("Again", (x, i) -> a.send("LOG"))
+                .setNegativeButton("Close", null).show();
     }
 
     void onNet(JSONObject o) {

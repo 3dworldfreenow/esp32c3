@@ -184,7 +184,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.30"
+#define FW_VERSION "3.31"
 // Built-in defaults (the app can change all of them). A private build adds c3_private.h with
 // C3_DEF_GW_SSID / C3_DEF_GW_PASS (router to share) and C3_DEF_SKEY (online server key).
 #if __has_include("c3_private.h")
@@ -1475,6 +1475,45 @@ String unhex(const String &h) {
   return o;
 }
 
+// ---- network log: the last ~3 KB of internet / server messages, for the app (LOG command)
+char nlogBuf[3072];
+size_t nlogLen = 0;
+portMUX_TYPE nlogMux = portMUX_INITIALIZER_UNLOCKED;
+void nlog(const char *fmt, ...) {
+  char line[240];
+  int k = snprintf(line, sizeof(line), "%lus ", (unsigned long) (millis() / 1000));
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(line + k, sizeof(line) - k, fmt, ap);
+  va_end(ap);
+  Serial.print(line);
+  size_t n = strlen(line);
+  if (!n) return;
+  if (line[n - 1] != '\n' && n < sizeof(line) - 1) { line[n++] = '\n'; line[n] = 0; }
+  portENTER_CRITICAL(&nlogMux);
+  if (nlogLen + n >= sizeof(nlogBuf)) {
+    size_t drop = nlogLen + n - sizeof(nlogBuf) + 256;
+    if (drop > nlogLen) drop = nlogLen;
+    memmove(nlogBuf, nlogBuf + drop, nlogLen - drop);
+    nlogLen -= drop;
+  }
+  memcpy(nlogBuf + nlogLen, line, n);
+  nlogLen += n;
+  portEXIT_CRITICAL(&nlogMux);
+}
+
+String nlogText();
+String logLines() { String s = nlogText(); s.replace("\n", "¶"); return s; }   // JSON keeps no newlines: the app splits on ¶
+
+String nlogText() {
+  portENTER_CRITICAL(&nlogMux);
+  String s;
+  s.reserve(nlogLen + 1);
+  for (size_t i = 0; i < nlogLen; i++) s += nlogBuf[i];
+  portEXIT_CRITICAL(&nlogMux);
+  return s;
+}
+
 // ======================================================================
 //  Internet gateway
 //   One board joins a router (NET on). Then:
@@ -1517,7 +1556,7 @@ void naptSet(bool on) {
   esp_netif_t *ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
   if (!ap) return;
   esp_err_t e = on ? esp_netif_napt_enable(ap) : esp_netif_napt_disable(ap);
-  Serial.printf("[net] sharing internet on our hotspot: %s (%s)\n", on ? "on" : "off", esp_err_to_name(e));
+  nlog("[net] sharing internet on our hotspot: %s (%s)\n", on ? "on" : "off", esp_err_to_name(e));
 }
 
 /** called at the end of startWifi: hand out a real DNS server to phones, rejoin the router */
@@ -1551,7 +1590,7 @@ void gwCheckTask(void *) {
   }
   gwOnline = ok;
   gwChecking = false;
-  Serial.printf("[net] internet check: %s\n", ok ? "OK" : gwErr.c_str());
+  nlog("[net] internet check: %s\n", ok ? "OK" : gwErr.c_str());
   vTaskDelete(nullptr);
 }
 
@@ -1621,7 +1660,7 @@ void srvTask(void *) {
   if (url.startsWith("https://")) { sec = new WiFiClientSecure(); sec->setInsecure(); sec->setHandshakeTimeout(20); sec->setTimeout(20); ok = h.begin(*sec, url); }
   else ok = h.begin(plain, url);
   srvCode = -1; srvResp = "";
-  Serial.printf("[srv] report %d to %s (%u bytes)\n", srvTries, url.c_str(), (unsigned) srvBody.length());
+  nlog("[srv] report %d to %s (%u bytes)\n", srvTries, url.c_str(), (unsigned) srvBody.length());
   uint32_t heap0 = ESP.getFreeHeap() / 1024, blk0 = ESP.getMaxAllocHeap() / 1024;
   if (ok) {
     h.setConnectTimeout(12000);
@@ -1717,14 +1756,15 @@ void srvLoop() {
     srvDone = false; srvBusy = false;
     srvOk = srvCode >= 200 && srvCode < 300;
     radioBusyUntil = millis();
+    nlog("[srv] report %d: %d in %lu ms - %s\n", srvTries, srvCode, (unsigned long) (now - srvStart), srvResp.substring(0, 120).c_str());
     srvErr = srvOk ? "" : (srvCode > 0 ? "server answered " + String(srvCode) : srvResp.substring(0, 150));
-    if (!srvOk) Serial.printf("[srv] report failed: %s\n", srvErr.c_str());
+    if (!srvOk) nlog("[srv] report failed: %s\n", srvErr.c_str());
     if (srvOk) {
       String cmds[8];
       int n = srvCmds(srvResp, cmds, 8);
       if (n) srvFastUntil = now + 120000;   // someone is using it: report every 5 s for 2 minutes
       for (int i = 0; i < n; i++) {
-        Serial.printf("[srv] command: %s\n", cmds[i].c_str());
+        nlog("[srv] command: %s\n", cmds[i].c_str());
         if (srvUser >= 0) handleCommand(srvUser, cmds[i]);
       }
     }
@@ -1820,7 +1860,7 @@ void webTask(void *) {
   memset(job.want, 0, sizeof(job.want));
   for (int i = 0; i < job.n; i++) job.want[i >> 3] |= 1 << (i & 7);
   job.next = 0; job.metaSent = false; job.doneAt = 0;
-  Serial.printf("[net] fetched %s: %d, %u bytes in %lu ms%s\n", job.url.c_str(), job.status, (unsigned) job.len,
+  nlog("[net] fetched %s: %d, %u bytes in %lu ms%s\n", job.url.c_str(), job.status, (unsigned) job.len,
                 (unsigned long) (millis() - job.t0), job.err.length() ? (" - " + job.err).c_str() : "");
   job.state = job.err.length() ? 3 : 2;
   vTaskDelete(nullptr);
@@ -2009,7 +2049,7 @@ void inetTask() {
     int ch = 0, best = -200, nn = WiFi.scanNetworks();
     for (int i = 0; i < nn; i++) if (WiFi.SSID(i) == defGwSsid && WiFi.RSSI(i) > best) { best = WiFi.RSSI(i); ch = WiFi.channel(i); }
     WiFi.scanDelete();
-    Serial.printf("[net] built-in router \"%s\": %s\n", defGwSsid.c_str(), ch ? ("seen, " + String(best) + " dBm").c_str() : "not seen");
+    nlog("[net] built-in router \"%s\": %s\n", defGwSsid.c_str(), ch ? ("seen, " + String(best) + " dBm").c_str() : "not seen");
     if (ch && best > -85) {
       gwAuto = false;
       gwOn = true; gwSsid = defGwSsid; gwPass = defGwPass; gwErr = "";
@@ -2030,7 +2070,7 @@ void inetTask() {
       esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N | WIFI_PROTOCOL_LR);
       WiFi.disconnect(false, false);
       WiFi.begin(gwSsid.c_str(), gwPass.length() >= 8 ? gwPass.c_str() : nullptr);
-      Serial.printf("[net] joining router \"%s\"\n", gwSsid.c_str());
+      nlog("[net] joining router \"%s\"\n", gwSsid.c_str());
     }
     if (up) {
       if (WiFi.channel() != cfg.ch && WiFi.channel() >= 1 && WiFi.channel() <= 13) { cfg.ch = WiFi.channel(); prefs.putInt("ch", cfg.ch); }
@@ -2081,7 +2121,7 @@ void inetTask() {
     int ch = deferredCh;
     deferredCh = 0;
     if (!gwOn && !fastOn && ch != cfg.ch) {
-      Serial.printf("[net] moving to channel %d (the internet board's router)\n", ch);
+      nlog("[net] moving to channel %d (the internet board's router)\n", ch);
       applySetting("ch", String(ch));
     }
   }
@@ -2659,6 +2699,8 @@ void handleCommand(int u, String line) {
   else if (cmd == "WEB") webCommand(u, rest);
   else if (cmd == "WEBRE") webResend(u, rest);
   else if (cmd == "OTAURL") otaFromUrl(u, rest);
+  else if (cmd == "LOG") sendUser(u, "{\"t\":\"log\",\"id\":" + q(hexId(cfg.id)) + ",\"fw\":\"" FW_VERSION "\",\"heap\":" + String(ESP.getFreeHeap() / 1024) +
+                                     ",\"blk\":" + String(ESP.getMaxAllocHeap() / 1024) + ",\"up\":" + String(millis() / 1000) + ",\"text\":" + q(logLines()) + "}\n");
   else if (cmd == "SCAN") sendUser(u, wifiScanJson());
   else if (cmd == "UNPAIR") { sendUser(u, info("all Bluetooth pairings removed")); delay(200); bleDeleteBonds(); }
   else if (cmd == "RESTART") { toAll(info("board restarting")); delay(500); ESP.restart(); }

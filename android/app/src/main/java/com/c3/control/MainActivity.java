@@ -2427,6 +2427,7 @@ public class MainActivity extends Activity {
                 case "rstate": radar.onState(o); break;
                 case "web": inet.onWeb(o); break;
                 case "net": inet.onNet(o); break;
+                case "log": inet.onLog(o); break;
                 case "scan":
                     if (inet.onScan(o)) break;
                     if (radar.fast != null && radar.fast.onScan(o)) break;
