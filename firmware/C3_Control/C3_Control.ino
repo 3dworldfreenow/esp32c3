@@ -184,7 +184,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.28"
+#define FW_VERSION "3.29"
 // Built-in defaults (the app can change all of them). A private build adds c3_private.h with
 // C3_DEF_GW_SSID / C3_DEF_GW_PASS (router to share) and C3_DEF_SKEY (online server key).
 #if __has_include("c3_private.h")
@@ -1616,13 +1616,19 @@ void srvTask(void *) {
   if (url.startsWith("https://")) { sec = new WiFiClientSecure(); sec->setInsecure(); ok = h.begin(*sec, url); }
   else ok = h.begin(plain, url);
   srvCode = -1; srvResp = "";
+  uint32_t heap0 = ESP.getFreeHeap() / 1024, blk0 = ESP.getMaxAllocHeap() / 1024;
   if (ok) {
+    h.setConnectTimeout(12000);
     h.setTimeout(15000);
     h.addHeader("Content-Type", "application/json");
     h.addHeader("X-C3-Key", srvKey);
     srvCode = h.POST(srvBody);
     if (srvCode > 0) srvResp = h.getString();
-    else srvResp = h.errorToString(srvCode);
+    else {
+      char tls[90] = "";
+      if (sec) sec->lastError(tls, sizeof(tls));
+      srvResp = h.errorToString(srvCode) + (tls[0] ? String(" - ") + tls : String("")) + " (heap " + String(heap0) + " KB, block " + String(blk0) + " KB)";
+    }
     h.end();
   }
   if (sec) delete sec;
@@ -1693,7 +1699,7 @@ void otaFromUrl(int u, const String &rest) {
   if (!url.length()) url = "https://github.com/3dworldfreenow/esp32c3/releases/download/latest/C3_Control-app.bin";
   prefs.putBool("spreadAfter", after == "spread");
   if (radarOn) radarStop();
-  otaUser = 99;   // radio stays quiet for the download
+  otaUser = 99;   // radio stays quiet for the download (Bluetooth Long Range listening pauses)
   spreadBusy = true;
   xTaskCreate(otaUrlTask, "otaurl", 12288, new String(url), 1, nullptr);
   sendUser(u, info("downloading firmware from the internet" + String(after == "spread" ? ", then updating every board" : "")));
@@ -1704,7 +1710,9 @@ void srvLoop() {
   if (srvDone) {
     srvDone = false; srvBusy = false;
     srvOk = srvCode >= 200 && srvCode < 300;
-    srvErr = srvOk ? "" : (srvCode > 0 ? "server answered " + String(srvCode) : srvResp.substring(0, 60));
+    radioBusyUntil = millis();
+    srvErr = srvOk ? "" : (srvCode > 0 ? "server answered " + String(srvCode) : srvResp.substring(0, 150));
+    if (!srvOk) Serial.printf("[srv] report failed: %s\n", srvErr.c_str());
     if (srvOk) {
       String cmds[8];
       int n = srvCmds(srvResp, cmds, 8);
@@ -1746,6 +1754,7 @@ void srvLoop() {
   }
   srvBody = body + "}";
   srvBusy = true;
+  radioBusyUntil = millis() + 20000;   // Bluetooth Long Range listening pauses: the radio is ours for the upload
   if (xTaskCreate(srvTask, "srv", 10240, nullptr, 1, nullptr) != pdPASS) { srvBusy = false; srvBody = ""; }
 }
 
@@ -1855,6 +1864,7 @@ void jobStart(uint16_t rid, uint16_t from, int user, int link, const String &url
   job.rid = rid; job.from = from; job.user = user; job.link = link; job.url = url;
   job.status = 0; job.trunc = false; job.ctype = ""; job.err = ""; job.t0 = millis();
   job.state = 1;
+  radioBusyUntil = millis() + 20000;
   if (xTaskCreate(webTask, "web", 12288, nullptr, 1, nullptr) != pdPASS) { job.err = "no memory"; job.state = 3; }
 }
 
