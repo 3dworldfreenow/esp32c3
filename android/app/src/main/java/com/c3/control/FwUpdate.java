@@ -79,7 +79,12 @@ class FwUpdate {
 
     boolean pendingSpread, autoFlow;
 
-    String newest() { return !dlVersion().isEmpty() ? dlVersion() : latest; }
+    String newest() {   // the higher of: online now, downloaded in the app
+        String d = dlVersion();
+        if (d.isEmpty()) return latest;
+        if (latest.isEmpty()) return d;
+        return older(d, latest) ? latest : d;
+    }
 
     static boolean older(String have, String want) {
         try {
