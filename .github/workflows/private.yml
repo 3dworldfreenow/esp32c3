@@ -1,0 +1,47 @@
+name: Private firmware
+
+# Builds C3_Control with your router and server key built in, taken from repository secrets
+# (Settings -> Secrets and variables -> Actions): C3_GW_SSID, C3_GW_PASS, C3_SRV_KEY, optional C3_SRV_URL.
+# Run it by hand (Actions -> Private firmware -> Run workflow). The result is a 1-day artifact, never a public release.
+on:
+  workflow_dispatch:
+
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install ESP32 core 4.0
+        run: |
+          URL=https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index --additional-urls $URL
+          arduino-cli core install esp32:esp32@4.0.0 --additional-urls $URL
+      - name: Built-in settings
+        env:
+          GW_SSID: ${{ secrets.C3_GW_SSID }}
+          GW_PASS: ${{ secrets.C3_GW_PASS }}
+          SKEY: ${{ secrets.C3_SRV_KEY }}
+          SRV: ${{ secrets.C3_SRV_URL }}
+        run: |
+          esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+          {
+            echo "#define C3_DEF_GW_SSID \"$(esc "$GW_SSID")\""
+            echo "#define C3_DEF_GW_PASS \"$(esc "$GW_PASS")\""
+            echo "#define C3_DEF_SKEY \"$(esc "$SKEY")\""
+            if [ -n "$SRV" ]; then echo "#define C3_DEF_SRV \"$(esc "$SRV")\""; fi
+          } > firmware/C3_Control/c3_private.h
+          [ -n "$GW_SSID" ] && [ -n "$SKEY" ] || { echo "::error::add the secrets C3_GW_SSID, C3_GW_PASS and C3_SRV_KEY first"; exit 1; }
+      - name: Compile
+        run: |
+          arduino-cli compile --fqbn esp32:esp32:makergo_c3_supermini:PartitionScheme=min_spiffs \
+            --output-dir out firmware/C3_Control
+          rm -f firmware/C3_Control/c3_private.h
+          mkdir dist
+          cp out/C3_Control.ino.merged.bin dist/C3_Control-private-firmware.bin
+          cp out/C3_Control.ino.bin dist/C3_Control-private-app.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: C3_Control-private
+          path: dist/
+          retention-days: 1
