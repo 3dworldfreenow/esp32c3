@@ -184,7 +184,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.27"
+#define FW_VERSION "3.28"
 // Built-in defaults (the app can change all of them). A private build adds c3_private.h with
 // C3_DEF_GW_SSID / C3_DEF_GW_PASS (router to share) and C3_DEF_SKEY (online server key).
 #if __has_include("c3_private.h")
@@ -512,6 +512,11 @@ void loadSettings() {
   gwPass = prefs.getString("gwpass", "");
   if (!gwSsid.length()) gwOn = false;
   String sS = slotField(0), sP = slotField(1), sK = slotField(2), sU = slotField(3);
+  // keep the private copy's settings, so later public updates (OTA) still know them
+  if (sS.length() && !prefs.isKey("defgw")) { prefs.putString("defgw", sS); prefs.putString("defgwp", sP); }
+  if (sK.length() && !prefs.isKey("skey")) prefs.putString("skey", sK);
+  if (sU.length() && !prefs.isKey("srv")) prefs.putString("srv", sU);
+  if (!sS.length() && prefs.isKey("defgw")) { sS = prefs.getString("defgw", ""); sP = prefs.getString("defgwp", ""); }
   defGwSsid = sS.length() ? sS : String(C3_DEF_GW_SSID);
   defGwPass = sS.length() ? sP : String(C3_DEF_GW_PASS);
   srvUrl = prefs.isKey("srv") ? prefs.getString("srv", "") : (sU.length() ? sU : String(C3_DEF_SRV));
