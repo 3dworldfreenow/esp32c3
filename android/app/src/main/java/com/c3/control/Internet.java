@@ -30,7 +30,7 @@ import java.util.Map;
 class Internet {
     final MainActivity a;
     Dialog d;
-    TextView tState, tStat, tOut;
+    TextView tState, tStat, tOut, tOnline;
     EditText eSsid, ePass, eUrl;
     boolean scanPending;
 
@@ -123,7 +123,50 @@ class Internet {
         root.addView(a.text("Through boards works where the phone has no signal (farm, roof). Speed is a few KB/s - "
                 + "good for messages, sensor data and small pages, not for video or WhatsApp.", 12, false, MainActivity.DIM));
 
-        root.addView(title("3 · Try it"));
+        root.addView(title("3 · Online server (see data and update from anywhere)"));
+        root.addView(a.text("The board with internet reports to your server every minute (status, all boards, Wi-Fi analyser) "
+                + "and runs commands from it - including firmware updates. Set this once; every board learns it.", 12, false, MainActivity.DIM));
+        EditText eSrv = a.edit(a.prefs.getString("srvUrl", ""), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        eSrv.setHint("https://your.domain");
+        String k0 = a.prefs.getString("srvKey", "");
+        if (k0.isEmpty()) {
+            StringBuilder k = new StringBuilder("c3_");
+            java.security.SecureRandom r = new java.security.SecureRandom();
+            for (int i = 0; i < 20; i++) k.append("abcdefghijkmnpqrstuvwxyz23456789".charAt(r.nextInt(32)));
+            k0 = k.toString();
+            a.prefs.edit().putString("srvKey", k0).apply();
+        }
+        EditText eKey = a.edit(k0, InputType.TYPE_CLASS_TEXT);
+        root.addView(eSrv);
+        root.addView(a.text("Network key (keep it secret - the server page asks for it once):", 12, false, MainActivity.DIM));
+        root.addView(eKey);
+        root.addView(a.row(
+                a.pill("☁ Save on all boards", MainActivity.BLUE, Color.WHITE, v -> {
+                    if (!a.connected()) { a.toast("Connect to a board first"); return; }
+                    String u = eSrv.getText().toString().trim().replaceAll("/+$", ""), k = eKey.getText().toString().trim();
+                    if (u.isEmpty() || k.length() < 8 || u.contains(" ")) { a.toast("Type the server address and a key (8+ characters)"); return; }
+                    a.prefs.edit().putString("srvUrl", u).putString("srvKey", k).apply();
+                    a.send("NET srv " + u + " " + k);
+                    a.ui.postDelayed(() -> { if (a.connected()) a.send("GET"); }, 3000);
+                }),
+                a.pill("📋 Copy key", MainActivity.CARD2, MainActivity.TXT, v -> {
+                    android.content.ClipboardManager cm = (android.content.ClipboardManager) a.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("C3 key", eKey.getText().toString()));
+                    a.toast("Key copied");
+                })));
+
+        root.addView(a.text("Online - works from anywhere, no board near you:", 12, true, MainActivity.TXT));
+        root.addView(a.row(
+                a.pill("📊 Boards online", MainActivity.CARD2, MainActivity.TXT, v -> online("GET", "/api/v1/c3/state", null)),
+                a.pill("⬆ Update ALL online", MainActivity.GREEN, Color.BLACK, v -> a.confirm(
+                        "The internet board downloads the newest firmware from GitHub, installs it, then updates every other board.\n\n"
+                                + "It starts within a minute (at its next report). Takes ~5-10 min.",
+                        () -> online("POST", "/api/v1/c3/command", "{\"cmd\":\"OTAURL https://github.com/3dworldfreenow/esp32c3/releases/download/latest/C3_Control-app.bin spread\"}")))));
+        tOnline = a.text("", 12, false, MainActivity.TXT);
+        tOnline.setTextIsSelectable(true);
+        root.addView(tOnline);
+
+        root.addView(title("4 · Try it"));
         eUrl = a.edit(a.prefs.getString("inetUrl", "http://example.com"), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         root.addView(eUrl);
         root.addView(a.row(
@@ -186,6 +229,8 @@ class Internet {
                     wifiTip = st.optString("ssid");
                 } else b.append("⏳ joining…");
                 if (net.optString("err").length() > 0) b.append("\n⚠ ").append(net.optString("err"));
+                if (net.optString("srv").length() > 0) b.append("\n☁ Server ").append(net.optString("srv")).append(": ")
+                        .append(net.optInt("srvok") == 1 ? "✓ reporting" : net.optString("srverr").isEmpty() ? "waiting…" : "✗ " + net.optString("srverr"));
             } else if (net == null) b.append("This board ").append(me).append(" needs firmware 3.24+ for internet (⬆ Firmware update)");
             else b.append("This board ").append(me).append(": no router");
             JSONArray pa = st.optJSONArray("peers");
@@ -359,6 +404,57 @@ class Internet {
             s = s.replaceAll("[ \\t\\x0B\\f\\r]+", " ").replaceAll("\\n\\s*\\n+", "\n\n").trim();
         }
         return s.length() > 6000 ? s.substring(0, 6000) + "\n…" : s;
+    }
+
+    /** talk to the online server from the phone's own internet (mobile data) */
+    void online(String method, String path, String body) {
+        String base = a.prefs.getString("srvUrl", ""), key = a.prefs.getString("srvKey", "");
+        if (base.isEmpty()) { a.toast("Save the server address first"); return; }
+        tOnline.setText("⏳ Asking the server…");
+        new Thread(() -> {
+            String res;
+            try {
+                HttpURLConnection c = (HttpURLConnection) new URL(base + path).openConnection();
+                c.setConnectTimeout(10000);
+                c.setReadTimeout(15000);
+                c.setRequestMethod(method);
+                c.setRequestProperty("X-C3-Key", key);
+                if (body != null) {
+                    c.setDoOutput(true);
+                    c.setRequestProperty("Content-Type", "application/json");
+                    c.getOutputStream().write(body.getBytes(StandardCharsets.UTF_8));
+                }
+                int code = c.getResponseCode();
+                InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+                ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int r;
+                while (in != null && (r = in.read(buf)) > 0) bo.write(buf, 0, r);
+                String txt = bo.toString("UTF-8");
+                res = code == 200 ? onlineText(txt) : "✗ Server " + code + ": " + txt.substring(0, Math.min(200, txt.length()));
+            } catch (Exception e) {
+                res = "✗ " + e.getMessage() + " - is the phone online?";
+            }
+            final String r1 = res;
+            a.ui.post(() -> { if (tOnline != null) tOnline.setText(r1); });
+        }).start();
+    }
+
+    static String onlineText(String txt) {
+        try {
+            JSONObject o = new JSONObject(txt);
+            if (o.has("queued")) return "✓ Sent. The internet board picks it up at its next report (within a minute).";
+            JSONArray bs = o.optJSONArray("boards");
+            if (bs == null) return txt;
+            StringBuilder b = new StringBuilder();
+            for (int i = 0; i < bs.length(); i++) {
+                JSONObject x = bs.getJSONObject(i);
+                b.append(x.optInt("gw") == 1 ? "🌐 " : "• ").append(x.optString("id")).append(" ").append(x.optString("nick"))
+                        .append("  fw ").append(x.optString("fw", "?")).append("  ").append(x.optString("ago")).append("\n");
+            }
+            if (o.has("note")) b.append(o.optString("note"));
+            return b.length() == 0 ? "No board has reported yet" : b.toString();
+        } catch (Exception e) { return txt.substring(0, Math.min(300, txt.length())); }
     }
 
     /** Wi-Fi mode: the phone's own connection (through the board when the phone is on its hotspot) */
