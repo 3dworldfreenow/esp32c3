@@ -126,7 +126,7 @@ class Internet {
         root.addView(title("3 · Online server (see data and update from anywhere)"));
         root.addView(a.text("The board with internet reports to your server every minute (status, all boards, Wi-Fi analyser) "
                 + "and runs commands from it - including firmware updates. Set this once; every board learns it.", 12, false, MainActivity.DIM));
-        EditText eSrv = a.edit(a.prefs.getString("srvUrl", ""), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        EditText eSrv = a.edit(a.prefs.getString("srvUrl", "https://iot.opirsys.com"), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         eSrv.setHint("https://your.domain");
         String k0 = a.prefs.getString("srvKey", "");
         if (k0.isEmpty()) {
@@ -409,7 +409,7 @@ class Internet {
 
     /** talk to the online server from the phone's own internet (mobile data) */
     void online(String method, String path, String body) {
-        String base = a.prefs.getString("srvUrl", ""), key = a.prefs.getString("srvKey", "");
+        String base = a.prefs.getString("srvUrl", "https://iot.opirsys.com"), key = a.prefs.getString("srvKey", "");
         if (base.isEmpty()) { a.toast("Save the server address first"); return; }
         tOnline.setText("⏳ Asking the server…");
         new Thread(() -> {

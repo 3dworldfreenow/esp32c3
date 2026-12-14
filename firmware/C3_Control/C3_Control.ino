@@ -184,7 +184,24 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.25"
+#define FW_VERSION "3.26"
+// Built-in defaults (the app can change all of them). A private build adds c3_private.h with
+// C3_DEF_GW_SSID / C3_DEF_GW_PASS (router to share) and C3_DEF_SKEY (online server key).
+#if __has_include("c3_private.h")
+#include "c3_private.h"
+#endif
+#ifndef C3_DEF_SRV
+#define C3_DEF_SRV "https://iot.opirsys.com"
+#endif
+#ifndef C3_DEF_SKEY
+#define C3_DEF_SKEY ""
+#endif
+#ifndef C3_DEF_GW_SSID
+#define C3_DEF_GW_SSID ""
+#endif
+#ifndef C3_DEF_GW_PASS
+#define C3_DEF_GW_PASS ""
+#endif
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -279,6 +296,8 @@ String gwSsid, gwPass;
 bool gwOnline = false, gwChecking = false, gwChecked = false, naptOn = false;
 String gwErr;
 String srvUrl, srvKey, srvOut, srvErr;   // online server
+bool gwAuto = false;
+uint32_t gwAutoAt = 8000;
 bool srvOk = false;
 String placeName;   // name of a fixed board's place ("Roof", "Farm pump"), shared with every board and phone
 // Aim mode: fast beacons so a Yagi can be pointed by watching the signal
@@ -479,8 +498,9 @@ void loadSettings() {
   gwSsid = prefs.getString("gwssid", "");
   gwPass = prefs.getString("gwpass", "");
   if (!gwSsid.length()) gwOn = false;
-  srvUrl = prefs.getString("srv", "");
-  srvKey = prefs.getString("skey", "");
+  srvUrl = prefs.isKey("srv") ? prefs.getString("srv", "") : String(C3_DEF_SRV);
+  srvKey = prefs.isKey("skey") ? prefs.getString("skey", "") : String(C3_DEF_SKEY);
+  gwAuto = !prefs.isKey("gw") && strlen(C3_DEF_GW_SSID) > 0;   // never set in the app: use the built-in router if this board sees it
   if (cfg.far) { cfg.wifiOn = false; cfg.link = 1; }   // runtime only: turning Far mode off brings the saved values back
   if (!cfg.ssid.length()) cfg.ssid = "C3-" + hexId(cfg.id);
   if (!cfg.name.length()) cfg.name = "C3-" + hexId(cfg.id);
@@ -1944,6 +1964,21 @@ void inetOnFrame(char type, uint16_t src, const String &body, int hops) {
 void inetTask() {
   uint32_t now = millis();
   srvLoop();
+  // built-in router: the board that can see it becomes the internet board (checked at start, then every 10 min)
+  if (gwAuto && !gwOn && !fastOn && !spreadBusy && (int32_t) (now - gwAutoAt) > 0) {
+    gwAutoAt = now + 600000;
+    int ch = 0, best = -200, nn = WiFi.scanNetworks();
+    for (int i = 0; i < nn; i++) if (WiFi.SSID(i) == C3_DEF_GW_SSID && WiFi.RSSI(i) > best) { best = WiFi.RSSI(i); ch = WiFi.channel(i); }
+    WiFi.scanDelete();
+    Serial.printf("[net] built-in router \"%s\": %s\n", C3_DEF_GW_SSID, ch ? ("seen, " + String(best) + " dBm").c_str() : "not seen");
+    if (ch && best > -85) {
+      gwAuto = false;
+      gwOn = true; gwSsid = C3_DEF_GW_SSID; gwPass = C3_DEF_GW_PASS; gwErr = "";
+      prefs.putBool("gw", true); prefs.putString("gwssid", gwSsid); prefs.putString("gwpass", gwPass);
+      if (ch != cfg.ch) { for (int i = 0; i < 3; i++) { sendNew('K', 0, "ch|" + String(ch)); delay(40); } cfg.ch = ch; prefs.putInt("ch", ch); }
+      gwJoinAt = 0;
+    }
+  }
   bool up = WiFi.isConnected() && WiFi.localIP() != IPAddress();
   if (up != naptOn) naptSet(up);   // share whatever upstream we have with phones on our hotspot
 

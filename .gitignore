@@ -1,11 +1,12 @@
+
 # Android / Gradle
-android/.gradle/
-android/build/
-android/app/build/
-android/local.properties
+# Arduino build output
 *.iml
 .idea/
-
-# Arduino build output
-out/
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
 build/
+firmware/C3_Control/c3_private.h
+out/
