@@ -254,7 +254,8 @@ class Internet {
 
     void onNet(JSONObject o) {
         if (o.optInt("on") == 1 && tStat != null) tStat.setText("Board joining \"" + o.optString("ssid") + "\" (channel " + o.optInt("ch") + ")…");
-        if (o.optInt("on") == 0) a.toast("Internet sharing off");
+        if (o.optInt("on") == 0 && tStat != null)
+            tStat.setText("Saved. This board is not connected to a router yet - use \"Connect board to internet\" (section 1) on the board nearest your Jio.");
         a.send("GET");
     }
 
