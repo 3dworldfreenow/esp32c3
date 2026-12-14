@@ -828,6 +828,11 @@ public class MainActivity extends Activity {
         String m = eMsg.getText().toString().trim().replace('\n', ' ');
         if (m.isEmpty()) return;
         if (!connected()) { toast("Not connected - Settings → Connect, or join a board's Wi-Fi"); return; }
+        if (m.startsWith("/") && m.length() > 1) {   // "/GET", "/OTAURL …": a raw board command
+            send(m.substring(1));
+            eMsg.setText("");
+            return;
+        }
         TextView r = textBubble(null, m, "sending… phone → " + phoneLink(), true);
         synchronized (waitingSent) { waitingSent.add(r); }
         send("MSG " + chatTo + " " + m);

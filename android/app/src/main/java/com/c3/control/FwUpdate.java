@@ -134,6 +134,16 @@ class FwUpdate {
     /** one tap: download if needed -> install on this board if needed -> this board updates the others */
     void updateAll() {
         if (!a.connected()) { a.toast("Connect to a board first"); return; }
+        // the board has internet itself (3.25+): it downloads from GitHub - no phone internet or board Wi-Fi needed
+        JSONObject st0 = a.lastStatus, net0 = st0 != null ? st0.optJSONObject("net") : null;
+        if (net0 != null && net0.optInt("up") == 1 && !older(st0.optString("fw"), "3.25")) {
+            String nw = newest();
+            a.confirm("Board " + a.myBoard + " is online, so it downloads the newest firmware" + (nw.isEmpty() ? "" : " (" + nw + ")")
+                    + " from the internet itself, installs it, then updates every other board.\n\n"
+                    + "Works over Bluetooth too. ~5-10 min; boards restart.",
+                    () -> a.send("OTAURL https://github.com/3dworldfreenow/esp32c3/releases/download/latest/C3_Control-app.bin spread"));
+            return;
+        }
         if (!file().exists() || (!latest.isEmpty() && older(dlVersion(), latest))) {
             autoFlow = true;
             download();
