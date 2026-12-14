@@ -28,6 +28,8 @@
  *   NET on <ssidhex> <passhex> | NET off | NET state   this board joins a router and shares the internet
  *   WEB <rid> <auto|en|lr|bt> <url>   fetch a web page through the board that has internet
  *   WEBRE <rid> <i,i,..>              ask again for lost parts
+ *   NET srv <url> <key>               online server: the internet board reports there and runs its commands
+ *   OTAURL <url> [spread]             download firmware from the internet and install it (then update the others)
  */
 
 #include <WiFi.h>
@@ -182,7 +184,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.24"
+#define FW_VERSION "3.25"
 #define LINK_PORT 4210
 #define APP_PORT 8989
 #define NEAR_RSSI -65
@@ -276,6 +278,8 @@ bool gwOn = false;           // internet gateway: this board joins a router and 
 String gwSsid, gwPass;
 bool gwOnline = false, gwChecking = false, gwChecked = false, naptOn = false;
 String gwErr;
+String srvUrl, srvKey, srvOut, srvErr;   // online server
+bool srvOk = false;
 String placeName;   // name of a fixed board's place ("Roof", "Farm pump"), shared with every board and phone
 // Aim mode: fast beacons so a Yagi can be pointed by watching the signal
 uint16_t aimWatch = 0;
@@ -305,7 +309,7 @@ bool brownoutFallback = false;
 
 // ---------------- users (phones) ----------------
 struct User {
-  uint8_t kind = 0;      // 0 free, 1 Bluetooth, 2 Wi-Fi
+  uint8_t kind = 0;      // 0 free, 1 Bluetooth, 2 Wi-Fi, 3 online server
   uint16_t conn = 0;     // Bluetooth connection handle
   int tcp = -1;          // Wi-Fi client slot
   uint16_t mtu = 23;
@@ -475,6 +479,8 @@ void loadSettings() {
   gwSsid = prefs.getString("gwssid", "");
   gwPass = prefs.getString("gwpass", "");
   if (!gwSsid.length()) gwOn = false;
+  srvUrl = prefs.getString("srv", "");
+  srvKey = prefs.getString("skey", "");
   if (cfg.far) { cfg.wifiOn = false; cfg.link = 1; }   // runtime only: turning Far mode off brings the saved values back
   if (!cfg.ssid.length()) cfg.ssid = "C3-" + hexId(cfg.id);
   if (!cfg.name.length()) cfg.name = "C3-" + hexId(cfg.id);
@@ -503,6 +509,8 @@ void sendUser(int u, const String &msg) {
     }
   } else if (x.kind == 2 && x.tcp >= 0 && tcpCli[x.tcp].connected()) {
     tcpCli[x.tcp].print(msg);
+  } else if (x.kind == 3) {   // online server: collected and sent with the next report
+    if (srvOut.length() + msg.length() < 6000 && !msg.startsWith("{\"t\":\"radar\"") && !msg.startsWith("{\"t\":\"fch\"")) srvOut += msg;
   }
 }
 
@@ -851,7 +859,7 @@ String statusJson(int u) {
   j += ",\"net\":{\"on\":" + String(gwOn ? 1 : 0) + ",\"ssid\":" + q(gwSsid) + ",\"up\":" + String(gwOn && WiFi.isConnected() ? 1 : 0) +
        ",\"ok\":" + String(gwOnline ? 1 : 0) + ",\"rssi\":" + String(gwOn && WiFi.isConnected() ? WiFi.RSSI() : 0) +
        ",\"ip\":" + q(gwOn && WiFi.isConnected() ? WiFi.localIP().toString() : String("")) + ",\"nat\":" + String(naptOn ? 1 : 0) +
-       ",\"err\":" + q(gwErr) + "}";
+       ",\"err\":" + q(gwErr) + ",\"srv\":" + q(srvUrl) + ",\"srvok\":" + String(srvOk ? 1 : 0) + ",\"srverr\":" + q(srvErr) + "}";
   j += ",\"users\":" + usersJson();
   j += ",\"peers\":" + peersJson();
   j += ",\"temp\":" + String(temperatureRead(), 1);
@@ -1538,7 +1546,166 @@ void inetCommand(int u, const String &rest) {
     WiFi.disconnect(false, false);
     if (naptOn) naptSet(false);
     sendUser(u, netJson());
+  } else if (a == "srv") {   // NET srv <url> <key>
+    String url = b, key = c;
+    url.trim(); key.trim();
+    while (url.endsWith("/")) url.remove(url.length() - 1);
+    if (url.length() && !url.startsWith("http")) url = "https://" + url;
+    srvUrl = url; srvKey = key; srvErr = ""; srvOk = false;
+    prefs.putString("srv", url); prefs.putString("skey", key);
+    for (int i = 0; i < 2; i++) { sendNew('K', 0, "srv|" + url + "|" + key); delay(30); }
+    sendUser(u, info(url.length() ? "online server set on all boards: " + url : "online server removed"));
+    sendUser(u, netJson());
   } else sendUser(u, netJson());
+}
+
+// ---------------- online server: the internet board reports every minute and runs the server's commands
+int srvUser = -1;
+volatile bool srvBusy = false, srvDone = false;
+String srvBody, srvResp;
+int srvCode = 0;
+uint32_t srvLast = 0, srvFastUntil = 0, srvScanAt = 0, srvSpreadAt = 0;
+
+void srvTask(void *) {
+  HTTPClient h;
+  WiFiClientSecure *sec = nullptr;
+  WiFiClient plain;
+  String url = srvUrl + "/api/v1/c3/report";
+  bool ok;
+  if (url.startsWith("https://")) { sec = new WiFiClientSecure(); sec->setInsecure(); ok = h.begin(*sec, url); }
+  else ok = h.begin(plain, url);
+  srvCode = -1; srvResp = "";
+  if (ok) {
+    h.setTimeout(15000);
+    h.addHeader("Content-Type", "application/json");
+    h.addHeader("X-C3-Key", srvKey);
+    srvCode = h.POST(srvBody);
+    if (srvCode > 0) srvResp = h.getString();
+    else srvResp = h.errorToString(srvCode);
+    h.end();
+  }
+  if (sec) delete sec;
+  srvBody = "";
+  srvDone = true;
+  vTaskDelete(nullptr);
+}
+
+/** the commands in {"cmds":["GET","MSG 0 hi"]} */
+int srvCmds(const String &r, String *out, int max) {
+  int p = r.indexOf("\"cmds\"");
+  if (p < 0) return 0;
+  p = r.indexOf('[', p);
+  if (p < 0) return 0;
+  int n = 0;
+  for (int i = p + 1; i < (int) r.length() && n < max; i++) {
+    char ch = r[i];
+    if (ch == ']') break;
+    if (ch != '"') continue;
+    String s;
+    for (i++; i < (int) r.length() && r[i] != '"'; i++) {
+      if (r[i] == '\\' && i + 1 < (int) r.length()) { i++; s += r[i] == 'n' ? ' ' : r[i]; }
+      else s += r[i];
+    }
+    out[n++] = s;
+  }
+  return n;
+}
+
+void otaUrlTask(void *arg) {
+  String *u = (String *) arg;
+  String url = *u;
+  delete u;
+  HTTPClient h;
+  WiFiClientSecure *sec = new WiFiClientSecure();
+  sec->setInsecure();
+  String res = "";
+  if (!h.begin(*sec, url)) res = "bad address";
+  else {
+    h.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    h.setTimeout(20000);
+    int code = h.GET();
+    int size = h.getSize();
+    if (code != 200) res = "download failed (" + String(code) + ")";
+    else if (size < 100000) res = "download has no size";
+    else if (!Update.begin(size)) res = String("no room: ") + Update.errorString();
+    else {
+      spreadSay("⬇ downloading firmware (" + String(size / 1024) + " KB) from the internet…");
+      size_t w = Update.writeStream(*h.getStreamPtr());
+      if (w != (size_t) size) { Update.abort(); res = "download cut at " + String(w / 1024) + " KB"; }
+      else if (!Update.end(true)) res = String("update failed: ") + Update.errorString();
+    }
+    h.end();
+  }
+  delete sec;
+  if (res.length()) { spreadSay("✗ " + res); otaUser = -1; spreadBusy = false; vTaskDelete(nullptr); return; }
+  spreadSay("✓ new firmware installed - restarting");
+  deferredRestart = true; deferredAt = millis();
+  vTaskDelete(nullptr);
+}
+
+void otaFromUrl(int u, const String &rest) {
+  if (!WiFi.isConnected()) { sendUser(u, err("this board has no internet (🌐 Net)")); return; }
+  if (spreadBusy || otaUser >= 0) { sendUser(u, err("busy with another update")); return; }
+  String url = rest, after = "";
+  int sp = rest.indexOf(' ');
+  if (sp > 0) { url = rest.substring(0, sp); after = rest.substring(sp + 1); }
+  if (!url.length()) url = "https://github.com/3dworldfreenow/esp32c3/releases/download/latest/C3_Control-app.bin";
+  prefs.putBool("spreadAfter", after == "spread");
+  if (radarOn) radarStop();
+  otaUser = 99;   // radio stays quiet for the download
+  spreadBusy = true;
+  xTaskCreate(otaUrlTask, "otaurl", 12288, new String(url), 1, nullptr);
+  sendUser(u, info("downloading firmware from the internet" + String(after == "spread" ? ", then updating every board" : "")));
+}
+
+void srvLoop() {
+  uint32_t now = millis();
+  if (srvDone) {
+    srvDone = false; srvBusy = false;
+    srvOk = srvCode >= 200 && srvCode < 300;
+    srvErr = srvOk ? "" : (srvCode > 0 ? "server answered " + String(srvCode) : srvResp.substring(0, 60));
+    if (srvOk) {
+      String cmds[8];
+      int n = srvCmds(srvResp, cmds, 8);
+      if (n) srvFastUntil = now + 120000;   // someone is using it: report every 5 s for 2 minutes
+      for (int i = 0; i < n; i++) {
+        Serial.printf("[srv] command: %s\n", cmds[i].c_str());
+        if (srvUser >= 0) handleCommand(srvUser, cmds[i]);
+      }
+    }
+    srvResp = "";
+  }
+  // after a firmware download with "spread": give the network a minute, then update the others
+  if (srvSpreadAt && (int32_t) (now - srvSpreadAt) > 0 && WiFi.isConnected() && !spreadBusy) {
+    srvSpreadAt = 0;
+    spreadTargets = "ALL"; spreadBusy = true; nearTarget = 0;
+    xTaskCreate(spreadTask, "spread", 8192, nullptr, 1, nullptr);
+  }
+  if (!srvUrl.length() || !srvKey.length() || !gwOn || !WiFi.isConnected() || srvBusy || spreadBusy || otaUser >= 0) return;
+  if (now - srvLast < (now < srvFastUntil ? 5000u : 60000u) && srvLast) return;
+  srvLast = now;
+  if (srvUser < 0 || users[srvUser].kind != 3) {
+    srvUser = newUser(3);
+    if (srvUser < 0) return;
+    users[srvUser].authed = true;
+    users[srvUser].name = "server";
+  }
+  String st = statusJson(srvUser);
+  st.trim();
+  String out = srvOut;
+  srvOut = "";
+  out.trim();
+  out.replace("\n", ",");
+  String body = "{\"board\":" + q(hexId(cfg.id)) + ",\"fw\":\"" FW_VERSION "\",\"kind\":\"st\",\"data\":" + st + ",\"out\":[" + out + "]";
+  if (!srvScanAt || now - srvScanAt > 600000) {   // Wi-Fi analyser every 10 minutes
+    srvScanAt = now;
+    String sc = wifiScanJson();
+    sc.trim();
+    body += ",\"scan\":" + sc;
+  }
+  srvBody = body + "}";
+  srvBusy = true;
+  if (xTaskCreate(srvTask, "srv", 10240, nullptr, 1, nullptr) != pdPASS) { srvBusy = false; srvBody = ""; }
 }
 
 class JobStream : public Stream {
@@ -1713,6 +1880,14 @@ void inetOnFrame(char type, uint16_t src, const String &body, int hops) {
     }
     return;
   }
+  if (type == 'K' && body.startsWith("srv|")) {   // srv|url|key: online server for whichever board has internet
+    String b[3];
+    if (splitBar(body, b, 3) == 3 && (b[1] != srvUrl || b[2] != srvKey)) {
+      srvUrl = b[1]; srvKey = b[2];
+      prefs.putString("srv", srvUrl); prefs.putString("skey", srvKey);
+    }
+    return;
+  }
   if (type == 'K') {   // ch|X
     String b[2];
     if (splitBar(body, b, 2) == 2 && b[0] == "ch") {
@@ -1768,6 +1943,7 @@ void inetOnFrame(char type, uint16_t src, const String &body, int hops) {
 
 void inetTask() {
   uint32_t now = millis();
+  srvLoop();
   bool up = WiFi.isConnected() && WiFi.localIP() != IPAddress();
   if (up != naptOn) naptSet(up);   // share whatever upstream we have with phones on our hotspot
 
@@ -2408,6 +2584,7 @@ void handleCommand(int u, String line) {
   else if (cmd == "NET") inetCommand(u, rest);
   else if (cmd == "WEB") webCommand(u, rest);
   else if (cmd == "WEBRE") webResend(u, rest);
+  else if (cmd == "OTAURL") otaFromUrl(u, rest);
   else if (cmd == "SCAN") sendUser(u, wifiScanJson());
   else if (cmd == "UNPAIR") { sendUser(u, info("all Bluetooth pairings removed")); delay(200); bleDeleteBonds(); }
   else if (cmd == "RESTART") { toAll(info("board restarting")); delay(500); ESP.restart(); }
@@ -2958,6 +3135,7 @@ void setup() {
 
   startWifi();
   Serial.println("[boot] Wi-Fi ok");
+  if (prefs.getBool("spreadAfter", false)) { prefs.putBool("spreadAfter", false); srvSpreadAt = millis() + 90000; }
   startBle();
   Serial.println("[boot] Bluetooth ok");
   web.on("/", webHome);
