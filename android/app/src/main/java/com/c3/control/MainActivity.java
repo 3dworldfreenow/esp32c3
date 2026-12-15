@@ -139,6 +139,8 @@ public class MainActivity extends Activity {
     volatile Socket tcpSock;
     volatile OutputStream tcpOut;
     volatile boolean tcpUp = false;
+    volatile boolean onlineUp = false;   // ☁ through the online server
+    TextView bOnline;
     volatile String tcpHost = "";
 
     // network state
@@ -178,6 +180,7 @@ public class MainActivity extends Activity {
     final SpeedTest speed = new SpeedTest(this);
     final FwUpdate fw = new FwUpdate(this);
     final Internet inet = new Internet(this);
+    final Online online = new Online(this);
     final TextView[] navItems = new TextView[6];
     TextView tTitle, tState, tNet, tPhone, tLink, tLog;
     Button bConnect, bTo, bMon, bMic;
@@ -435,6 +438,8 @@ public class MainActivity extends Activity {
         eKey = edit(prefs.getString("key", "8989"), InputType.TYPE_CLASS_NUMBER);
         bConnect = pill("Connect", BLUE, Color.WHITE, v -> onConnectClick());
         g.addView(row(label("Bluetooth passkey"), eKey, bConnect));
+        bOnline = pill("☁ Online - use boards from anywhere", GREEN, Color.BLACK, v -> online.toggle());
+        g.addView(row(bOnline));
         cAuto = check("Auto-switch to nearest board", "auto", true);
         g.addView(cAuto);
         cLr = check("Use Bluetooth Long Range (S8) when possible", "lr", true);
@@ -666,6 +671,12 @@ public class MainActivity extends Activity {
         });
     }
 
+    void onlineChanged() {
+        if (bOnline != null) bOnline.setText(online.on ? "☁ Online ✓ - tap to stop" : "☁ Online - use boards from anywhere");
+        if (!online.on && !ready && !tcpUp) { lastStatus = null; state("Not connected"); }
+        else updateState();
+    }
+
     void state(String s) {
         ui.post(() -> {
             tState.setText("● " + s);
@@ -678,16 +689,20 @@ public class MainActivity extends Activity {
         return n.isEmpty() ? "Me" : n;
     }
 
-    boolean connected() { return ready || tcpUp; }
+    boolean connected() { return ready || tcpUp || onlineUp; }
+    boolean onlineOnly() { return onlineUp && !ready && !tcpUp; }
 
     String phoneLink() {
         if (tcpUp && ready) return "Wi-Fi + Bluetooth";
         if (tcpUp) return "Wi-Fi";
         if (ready) return "Bluetooth" + (txPhy == 3 ? " LR" : "");
+        if (onlineUp) return "☁ Online";
         return "none";
     }
 
     void updateState() {
+        if ((ready || tcpUp) && online.on) online.stop();   // a board is near: use it directly
+        if (onlineOnly()) { state(online.label()); return; }
         if (connected()) {
             String r = ready ? " · " + rssi + " dBm" : "";
             state("Board " + boardLabel(myBoard, myNick) + " · " + phoneLink() + r);
@@ -2238,6 +2253,18 @@ public class MainActivity extends Activity {
         if (!connected()) { toast("Not connected"); return; }
         if (fw.busy && tcpUp) return;   // firmware bytes are on the Wi-Fi link right now
         final String c = cmd;
+        if (onlineOnly()) {   // through the server: the board runs it at its next report
+            if (c.equals("GET")) { online.poll(); return; }
+            if (c.startsWith("LOC ") || c.startsWith("AIM ") || c.startsWith("SPEED ") || c.startsWith("WEB") || c.startsWith("FILE ")
+                    || c.startsWith("BLAST") || c.startsWith("RADAR") || c.startsWith("OTA ")) {
+                toast("Not available online - connect to a board for this");
+                return;
+            }
+            log("> " + c.replaceAll("^(RCMD \\S+ )\\S+", "$1****") + "   [phone → server → board]");
+            online.command(c);
+            if (onSent != null) ui.post(onSent);
+            return;
+        }
         boolean quiet = c.equals("GET") || c.startsWith("LOC ") || c.startsWith("AIM ") || c.startsWith("SPEED ")
                 || c.startsWith("WEBRE ") || (speed.active() && c.startsWith("RCMD ")) || (c.startsWith("FILE ") && !c.matches("^FILE \\S+ \\S+ 0 .*"));
         if (!quiet) log("> " + c.replaceAll("^(RCMD \\S+ )\\S+", "$1****") + "   [phone → board by " + (tcpUp ? "Wi-Fi" : "Bluetooth") + "]");
