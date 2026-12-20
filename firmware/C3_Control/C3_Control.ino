@@ -29,6 +29,8 @@
  *   WEB <rid> <auto|en|lr|bt> <url>   fetch a web page through the board that has internet
  *   WEBRE <rid> <i,i,..>              ask again for lost parts
  *   NET srv <url> <key>               online server: the internet board reports there and runs its commands
+ *   RADAR keep <ids> <rate> | RADAR off   radar that stays on by itself (online radar: summaries go to the server)
+ *   LIVE                              report to the server every 5 s for 3 minutes (someone is watching online)
  *   OTAURL <url> [spread]             download firmware from the internet and install it (then update the others)
  */
 
@@ -184,7 +186,7 @@ inline int open(const Keys &k, const uint8_t *in, size_t len, uint8_t *plain, si
 
 }  // namespace c3
 
-#define FW_VERSION "3.32"
+#define FW_VERSION "3.33"
 // Built-in defaults (the app can change all of them). A private build adds c3_private.h with
 // C3_DEF_GW_SSID / C3_DEF_GW_PASS (router to share) and C3_DEF_SKEY (online server key).
 #if __has_include("c3_private.h")
@@ -297,6 +299,8 @@ bool gwOnline = false, gwChecking = false, gwChecked = false, naptOn = false;
 String gwErr;
 String srvUrl, srvKey, srvOut, srvErr;   // online server
 volatile bool srvBusy = false;
+String radarKeepIds, radarKeepRate = "10";   // RADAR keep: stays on, restarts after a reboot
+uint32_t radarKeepAt = 0;
 uint32_t srvStart = 0;
 int srvTries = 0;
 bool gwAuto = false;
@@ -429,6 +433,7 @@ void inetOnFrame(char type, uint16_t src, const String &body, int hops);
 void inetTask();
 void inetStartWifi();
 String radarJson(const String &body);
+void radarFeed(const String &body);
 uint16_t phyConn = 0xFFFF;
 uint32_t phyAt = 0;
 
@@ -524,7 +529,12 @@ void loadSettings() {
   defGwPass = sS.length() ? sP : String(C3_DEF_GW_PASS);
   srvUrl = prefs.isKey("srv") ? prefs.getString("srv", "") : (sU.length() ? sU : String(C3_DEF_SRV));
   srvKey = prefs.isKey("skey") ? prefs.getString("skey", "") : (sK.length() ? sK : String(C3_DEF_SKEY));
-  gwAuto = !prefs.isKey("gw") && defGwSsid.length() > 0;   // never set in the app: use the built-in router if this board sees it
+  gwAuto = !prefs.isKey("gw") && defGwSsid.length() > 0;
+  if (prefs.isKey("rkeep")) {
+    String rk = prefs.getString("rkeep", "");
+    int bar = rk.indexOf('|');
+    if (bar > 0) { radarKeepIds = rk.substring(0, bar); radarKeepRate = rk.substring(bar + 1); }
+  }   // never set in the app: use the built-in router if this board sees it
   if (cfg.far) { cfg.wifiOn = false; cfg.link = 1; }   // runtime only: turning Far mode off brings the saved values back
   if (!cfg.ssid.length()) cfg.ssid = "C3-" + hexId(cfg.id);
   if (!cfg.name.length()) cfg.name = "C3-" + hexId(cfg.id);
@@ -1174,7 +1184,7 @@ void processRaw(const uint8_t *data, int len, const char *via, int rssi, IPAddre
       radarApply(f.body);
     } else if (f.type == 'Y' && f.dst == cfg.id) {   // radar report for the board that started it
       String j = radarJson(f.body);
-      if (j.length()) toAll(j);
+      if (j.length()) { toAll(j); radarFeed(f.body); }
     } else if (f.type == 'G' || f.type == 'K' || ((f.type == 'W' || f.type == 'V') && f.dst == cfg.id)) {
       inetOnFrame(f.type, f.src, f.body, hops);   // internet: gateway hello, channel move, web request / answer
     } else if (f.type == 'R' && f.dst == cfg.id) {   // reply: mid|json
@@ -1237,6 +1247,15 @@ String radarIds;
 String radarErr;
 uint32_t radarUntil = 0, radarLastPing = 0, radarLastReport = 0;
 uint8_t radarMacs[RADAR_LINKS][6];
+
+// ---- online radar: 2-second summaries per link, sent with the server reports
+struct RAgg { uint16_t rx = 0, tx = 0; float w = 0, j = 0, rs = 0, rssi = 0; int n = 0; };
+RAgg ragg[8];
+uint32_t raggAt = 0;
+struct RRec { uint32_t t; uint16_t rx, tx, w, j; int16_t rs, rssi; };
+#define RREC_N 240
+RRec rrec[RREC_N];
+int rrecHead = 0, rrecCount = 0, rrecSent = 0;
 volatile int radarMacN = 0;
 struct CsiItem { uint8_t mac[6]; int8_t rssi; uint8_t amp[RADAR_SC]; uint32_t t; };
 QueueHandle_t csiQueue;
@@ -1768,6 +1787,7 @@ void srvLoop() {
     srvDone = false; srvBusy = false;
     srvOk = srvCode >= 200 && srvCode < 300;
     radioBusyUntil = millis();
+    if (srvOk && rrecSent) { rrecCount -= min(rrecSent, rrecCount); rrecSent = 0; }   // the server has them
     nlog("[srv] report %d: %d in %lu ms - %s\n", srvTries, srvCode, (unsigned long) (now - srvStart), srvResp.substring(0, 120).c_str());
     srvErr = srvOk ? "" : (srvCode > 0 ? "server answered " + String(srvCode) : srvResp.substring(0, 150));
     if (!srvOk && srvPlain && (srvCode == 301 || srvCode == 302 || srvCode == 307 || srvCode == 308))
@@ -1818,6 +1838,9 @@ void srvLoop() {
     sc.trim();
     body += ",\"scan\":" + sc;
   }
+  if (rrecCount) body += ",\"radar\":\"" + radarRecs(now) + "\"";
+  body += ",\"rstate\":{\"on\":" + String(radarOn ? 1 : 0) + ",\"ids\":" + q(radarIds) + ",\"keep\":" + q(radarKeepIds) +
+          ",\"rate\":" + String(radarRate) + ",\"ctrl\":" + q(hexId(radarCtrl)) + ",\"err\":" + q(radarErr) + "}";
   srvBody = body + "}";
   srvBusy = true;
   srvStart = now;
@@ -2073,6 +2096,13 @@ void inetOnFrame(char type, uint16_t src, const String &body, int hops) {
 void inetTask() {
   uint32_t now = millis();
   srvLoop();
+  // RADAR keep: (re)start and refresh the radar by ourselves - no phone needed
+  if (radarKeepIds.length() && !fastOn && !spreadBusy && otaUser < 0 && (!radarOn || now - radarKeepAt > 120000) && now > 15000) {
+    radarKeepAt = now;
+    String body = "on|" + hexId(cfg.id) + "|" + radarKeepRate + "|" + radarKeepIds;
+    sendNew('Z', 0, body);
+    radarApply(body);
+  }
   // built-in router: the board that can see it becomes the internet board (checked at start, then every 10 min)
   if (gwAuto && !gwOn && !fastOn && !spreadBusy && (int32_t) (now - gwAutoAt) > 0) {
     gwAutoAt = now + 600000;
@@ -2239,6 +2269,53 @@ String radarJson(const String &body) {   // rx|tx|n|rssi10|rstd10|w1e4|j1e4|a0,.
          String(b[5].toInt() / 10000.0, 4) + ",\"j\":" + String(b[6].toInt() / 10000.0, 4) + ",\"amp\":[" + b[7] + "]}\n";
 }
 
+void rrecFlush(uint32_t now) {
+  for (auto &g : ragg) {
+    if (!g.n) continue;
+    RRec &r = rrec[rrecHead];
+    r.t = now; r.rx = g.rx; r.tx = g.tx;
+    r.w = (uint16_t) constrain(g.w / g.n * 10000, 0, 65000); r.j = (uint16_t) constrain(g.j / g.n * 10000, 0, 65000);
+    r.rs = (int16_t) (g.rs / g.n * 10); r.rssi = (int16_t) (g.rssi / g.n * 10);
+    rrecHead = (rrecHead + 1) % RREC_N;
+    if (rrecCount < RREC_N) rrecCount++;
+    else if (rrecSent > 0) rrecSent--;   // the oldest (maybe in flight) was overwritten
+    g = RAgg();
+  }
+}
+
+/** one radar line (rx|tx|n|rssi10|rstd10|w1e4|j1e4|amps) into the 2-second summaries */
+void radarFeed(const String &body) {
+  String b[8];
+  if (splitBar(body, b, 8) < 7) return;
+  uint32_t now = millis();
+  if (now - raggAt >= 2000) { rrecFlush(now); raggAt = now; }
+  uint16_t rx = parseId(b[0]), tx = parseId(b[1]);
+  RAgg *g = nullptr;
+  for (auto &x : ragg) if (x.n && x.rx == rx && x.tx == tx) g = &x;
+  if (!g) for (auto &x : ragg) if (!x.n) { g = &x; break; }
+  if (!g) return;
+  g->rx = rx; g->tx = tx;
+  g->w += b[5].toInt() / 10000.0f; g->j += b[6].toInt() / 10000.0f;
+  g->rs += b[4].toInt() / 10.0f; g->rssi += b[3].toInt() / 10.0f;
+  g->n++;
+}
+
+/** "age,rx,tx,w,j,rstd,rssi;..." oldest first, for the report */
+String radarRecs(uint32_t now) {
+  String s;
+  int n = rrecCount;
+  if (n > 120) n = 120;   // at most 120 per report (memory); the rest goes next time
+  int start = (rrecHead - rrecCount + RREC_N) % RREC_N;
+  s.reserve(n * 30);
+  for (int k = 0; k < n; k++) {
+    RRec &r = rrec[(start + k) % RREC_N];
+    s += String((now - r.t) / 1000) + "," + hexId(r.rx) + "," + hexId(r.tx) + "," + String(r.w) + "," + String(r.j) + "," +
+         String(r.rs) + "," + String(r.rssi) + ";";
+  }
+  rrecSent = n;
+  return s;
+}
+
 void radarTask() {
   if (!radarOn) return;
   uint32_t now = millis();
@@ -2360,7 +2437,7 @@ void radarTask() {
       for (int g = 0; g < 16; g++) { if (g) amps += ","; amps += String((int)(l.amp16[g] / n)); }
       String body = hexId(cfg.id) + "|" + hexId(l.id) + "|" + String(l.n) + "|" + String((int)(rm * 10)) + "|" +
                     String((int)(rsd * 10)) + "|" + String((int)(wm * 10000)) + "|" + String((int)(wsd * 10000)) + "|" + amps;
-      if (radarCtrl == cfg.id) toAll(radarJson(body));
+      if (radarCtrl == cfg.id) { toAll(radarJson(body)); radarFeed(body); }
       else sendNew('Y', radarCtrl, body);
       l.n = 0; l.rs = l.rs2 = l.ws = l.ws2 = 0;
       for (auto &v : l.amp16) v = 0;
@@ -2637,6 +2714,18 @@ void handleCommand(int u, String line) {
     }
     ids.toUpperCase();
     if (a == "state") { sendUser(u, radarStateJson()); return; }
+    if (a == "keep") {   // RADAR keep <ids> <rate>: stays on (refreshed by this board), also after a restart
+      if (ids.length() < 4) { sendUser(u, err("use: RADAR keep <id,id> <rate>")); return; }
+      radarKeepIds = ids; radarKeepRate = String(constrain(rate.toInt(), 5, 50));
+      prefs.putString("rkeep", radarKeepIds + "|" + radarKeepRate);
+      radarKeepAt = 0;
+      a = "on";
+      rate = radarKeepRate;
+      sendUser(u, info("radar stays on: " + ids + " at " + rate + " Hz"));
+    } else if (a == "off" && radarKeepIds.length()) {
+      radarKeepIds = "";
+      prefs.remove("rkeep");
+    }
     String fastExtra;
     if (a == "fast") {   // RADAR fast <ids> <rate> <ssid hex> <pass hex>
       int s1 = rate.indexOf(' ');
@@ -2741,6 +2830,7 @@ void handleCommand(int u, String line) {
   else if (cmd == "WEB") webCommand(u, rest);
   else if (cmd == "WEBRE") webResend(u, rest);
   else if (cmd == "OTAURL") otaFromUrl(u, rest);
+  else if (cmd == "LIVE") { srvFastUntil = millis() + 180000; srvLast = 0; sendUser(u, info("live: reporting every 5 s for 3 minutes")); }
   else if (cmd == "LOG") sendUser(u, "{\"t\":\"log\",\"id\":" + q(hexId(cfg.id)) + ",\"fw\":\"" FW_VERSION "\",\"heap\":" + String(ESP.getFreeHeap() / 1024) +
                                      ",\"blk\":" + String(ESP.getMaxAllocHeap() / 1024) + ",\"up\":" + String(millis() / 1000) + ",\"text\":" + q(logLines()) + "}\n");
   else if (cmd == "SCAN") sendUser(u, wifiScanJson());

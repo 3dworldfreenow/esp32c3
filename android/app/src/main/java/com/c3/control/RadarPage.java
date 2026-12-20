@@ -177,6 +177,7 @@ class RadarPage {
                 a.pill("■ Stop", MainActivity.RED, Color.BLACK, v -> stop())));
         tStatus = a.text("Radar off", 13, false, MainActivity.DIM);
         c1.addView(tStatus);
+        c1.addView(a.row(a.pill("☁ Online radar (from anywhere)", MainActivity.BLUE, Color.WHITE, v -> new OnlineRadar(a).open())));
         c1.addView(a.row(a.pill("🚀 Fast radar · full screen · 3D (phone hotspot)", MainActivity.ORANGE, Color.BLACK, v -> {
             if (fast == null) fast = new FastRadar(a, this);
             fast.open();
